@@ -160,6 +160,7 @@ pub fn message(output: &Value, fallback: &str) -> String {
         "state_mismatch" => "授权回调 state 校验未通过，未写回",
         "workspace_unmatched" => "无法匹配原账号工作区，已停止写回",
         "identity_unconfirmed" => "新授权的用户或预期工作区校验未通过，未写回",
+        "account_deactivated" => "账号已被上游停用或删除，无法继续授权",
         _ => "未取得可公开的具体错误，未保存上游原始响应",
     };
     let mut message = format!("{stage}：{reason}");
@@ -169,7 +170,25 @@ pub fn message(output: &Value, fallback: &str) -> String {
     {
         message.push_str(&format!("（最后响应 HTTP {status}）"));
     }
+    if let Some(code) = diagnostic["upstreamCode"]
+        .as_str()
+        .filter(|code| is_safe_upstream_code(code))
+    {
+        message.push_str(&format!("（上游错误码 {code}）"));
+    }
     message
+}
+
+fn is_safe_upstream_code(code: &str) -> bool {
+    // 只接受严格枚举形态的短 token，避免上游正文或敏感内容进入任务历史
+    (3..=48).contains(&code.len())
+        && code
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
 }
 
 #[cfg(test)]
@@ -187,6 +206,26 @@ mod tests {
         assert!(rendered.contains("HTTP 403"));
         assert!(!rendered.contains("private-body"));
         assert_eq!(message(&json!({}), "legacy"), "legacy");
+    }
+
+    #[test]
+    fn renders_deactivated_account_and_safe_upstream_code() {
+        let rendered = message(
+            &json!({"diagnostic":{"stage":"mfa_verify","reason":"account_deactivated","httpStatus":403}}),
+            "fallback",
+        );
+        assert!(rendered.contains("停用或删除"));
+        let rendered = message(
+            &json!({"diagnostic":{"stage":"mfa_verify","reason":"mfa_verification_failed","httpStatus":403,"upstreamCode":"some_new_code"}}),
+            "fallback",
+        );
+        assert!(rendered.contains("上游错误码 some_new_code"));
+        let rendered = message(
+            &json!({"diagnostic":{"stage":"mfa_verify","reason":"mfa_verification_failed","httpStatus":403,"upstreamCode":"Bad Code With Spaces And Secrets!"}}),
+            "fallback",
+        );
+        assert!(!rendered.contains("Bad Code"));
+        assert!(!rendered.contains("上游错误码"));
     }
 
     #[test]
