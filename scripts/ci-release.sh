@@ -19,6 +19,12 @@ tar -xzf .cache/tools/go-containerregistry_Linux_x86_64.tar.gz -C .cache/tools c
 
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build
+if [[ "${GITHUB_REF:-}" != refs/tags/* ]]; then
+  python -B -m unittest discover -s verification -p 'test_*.py'
+  node verification/batch-test.mjs
+  cargo +1.99.1 build -j 1 --manifest-path backend/Cargo.toml --locked
+  node verification/protocol-test.mjs
+fi
 python scripts/prepare_runtime.py --crane "$PWD/.cache/tools/crane"
 python scripts/build_runtime.py
 cargo +1.99.1 zigbuild -j 1 --manifest-path backend/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu.2.28

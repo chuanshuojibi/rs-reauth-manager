@@ -41,7 +41,19 @@ globalThis.window = { codexProxyPlugin: { version: 2, theme: 'light', request: a
     if (throwAfterSubmit) throw new Error('fixture response lost')
     return reply({ jobs })
   }
+  if (input.path === 'api/workspace-detect') {
+    assert.deepEqual(body.accountIds, ['healthy'])
+    jobs.push({ ...job('healthy', 'success', body.requestId), kind: 'workspace', step: 'workspace_detected', workspaceChoices: [{ id: 'current-workspace', name: 'Current Team' }, { id: 'alternate-workspace' }] })
+    return reply({ jobs })
+  }
   if (input.path === 'api/force-submit') {
+    if (body.workspaceId === 'current-workspace') {
+      assert.equal(body.confirmation, 'reauth_original_workspace')
+      assert.equal(body.sourceRequestId, jobs.at(-1).requestId)
+      latestBatch = body.requestId
+      jobs.push(job('healthy', 'queued', latestBatch))
+      return reply({ jobs })
+    }
     assert.equal(body.confirmation, 'replace_workspace_and_disable')
     assert.equal(body.workspaceId, 'alternate-workspace')
     latestBatch = body.requestId
@@ -191,6 +203,17 @@ try {
   assert.equal(state.ready(directTarget), false); assert.equal(state.logoutReady(directTarget), false)
   jobs = []; await state.load()
   check('Direct accounts can be selected and reauthorized, are not invalid, and still reject concurrent tasks')
+  accounts[3].workspaceId = 'current-workspace'; await state.load()
+  const workspaceTarget = state.accounts.value.find(a => a.id === 'healthy')
+  assert.equal(state.canForce(workspaceTarget), false)
+  await state.detectWorkspaces(workspaceTarget)
+  assert.equal(state.canForce(workspaceTarget), true)
+  state.openForce(workspaceTarget); state.forceWorkspace.value = 'alternate-workspace'; state.forceConfirmed.value = true
+  state.forceWorkspace.value = 'current-workspace'
+  assert.equal(state.forceConfirmed.value, false); assert.equal(state.selectsOriginalWorkspace.value, true)
+  await state.submitForce()
+  assert.equal(state.error.value, ''); assert.equal(state.showForce.value, false); assert.equal(accounts[3].enabled, true)
+  check('Detected workspaces become selectable and selecting the current one does not require disabling scheduling')
   const logoutTarget = { ...accounts[0], notesValid: false, proxy: null }; accounts[0] = logoutTarget; await state.load()
   assert.equal(state.ready(logoutTarget), false); assert.equal(state.logoutReady(logoutTarget), true)
   let logoutCalls = calls.filter(c => c.path === 'api/logout').length

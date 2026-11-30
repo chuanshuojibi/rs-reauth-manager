@@ -60,7 +60,7 @@ function send(input, payload = Buffer.alloc(0)) {
 const result = (id, value = {}, payload) => send({ type: 'result', id, result: value }, payload)
 async function callback(meta, payload) {
   const data = payload.length ? JSON.parse(payload.toString()) : meta.params
-  if (meta.method === 'host.auth.get_runtime') { assert.ok(payload.length); assert.deepEqual(meta.params, {}); return result(meta.id, {}, { account_id: data.account_id, provider_id: 'openai', credential_revision: revisions.get(data.account_id) }) }
+  if (meta.method === 'host.auth.get_runtime') { assert.ok(payload.length); assert.deepEqual(meta.params, {}); return result(meta.id, {}, { account_id: data.account_id, provider_id: 'openai', credential_revision: revisions.get(data.account_id), credential_state: data.account_id === 'same_expired' ? 'expired' : 'ready' }) }
   if (meta.method === 'host.auth.get') {
     assert.ok(payload.length); assert.deepEqual(meta.params, {}); assert.deepEqual(Object.keys(data), ['account_id'])
     const a = accounts.find(a => a.id === data.account_id)
@@ -70,16 +70,26 @@ async function callback(meta, payload) {
   if (meta.method === 'host.auth.save') {
     assert.ok(payload.length); assert.deepEqual(meta.params, {}); assert.equal(data.action, 'replace')
     const a = accounts.find(a => a.id === data.account_id), old = credentials.get(a.id)
-    assert.equal(a.enabled, a.id.startsWith('same_') ? true : false); assert.equal(a.capacity.usedSlots, 0); assert.equal(data.credential_revision, revisions.get(a.id))
+    assert.equal(a.enabled, a.id.startsWith('same_') && a.id !== 'same_disabled'); assert.equal(a.capacity.usedSlots, 0); assert.equal(data.credential_revision, revisions.get(a.id))
     for (const key of ['installation_id', 'transport', 'cookies', 'oauth_client_id', 'oauth_scope']) assert.deepEqual(data.facts.material[key], old.facts.material[key])
-    assert.equal(data.facts.email, old.facts.email); assert.equal(data.facts.upstream_user_id, old.facts.upstream_user_id); assert.equal(data.facts.name, old.facts.name)
+    assert.equal(data.facts.email, old.facts.email); assert.equal(data.facts.upstream_user_id, old.facts.upstream_user_id)
+    assert.ok(data.facts.name.trim() && Buffer.byteLength(data.facts.name) <= 200 && !/\p{Cc}/u.test(data.facts.name))
+    if (old.facts.name.trim()) assert.equal(data.facts.name, old.facts.name)
     assert.equal(data.facts.plan_type, a.id.startsWith('force_') || a.id.startsWith('same_') ? 'plus' : 'free'); assert.equal(data.facts.upstream_account_id, a.id.startsWith('same_') ? 'original-workspace' : a.id.startsWith('force_') ? 'alternate-workspace' : 'personal-workspace'); assert.equal(data.facts.material.refresh_token, 'fallback-private-rt')
     saves.push(a.id)
-    if (a.id === 'fb_save_failure') return result(meta.id, {}, {})
-    a.accountId = data.facts.upstream_account_id; a.planType = data.facts.plan_type; a.status = 'normal'
+    if (a.id === 'same_conflict') return send({ type: 'error', id: meta.id, error: { code: 'conflict', send_state: 'not_sent', message: '数据已更新，请刷新后再操作' } })
+    if (a.id === 'fb_save_failure' || a.id === 'same_review') return result(meta.id, {}, {})
+    a.accountId = data.facts.upstream_account_id; a.planType = data.facts.plan_type; a.name = data.facts.name; a.status = 'normal'
+    if (a.id === 'same_quota') a.status = 'quota_exhausted'
+    if (a.id === 'same_disabled') a.status = 'disabled'
     const revision = revisions.get(a.id) + 1; revisions.set(a.id, revision)
     credentials.set(a.id, { ...old, credential_revision: revision, facts: structuredClone(data.facts) })
     if (a.id === 'fb_uncertain') return result(meta.id, {}, {})
+    if (a.id === 'same_lost_receipt') return send({ type: 'error', id: meta.id, error: { code: 'fault', send_state: 'ambiguous', message: 'fixture-password fallback-private-rt' } })
+    if (a.id === 'same_other_tokens') {
+      credentials.get(a.id).facts.material.refresh_token = old.facts.material.refresh_token
+      return result(meta.id, {}, {})
+    }
     if (a.id === 'fb_postcheck') a.enabled = true
     return result(meta.id, {}, { account_id: a.id, credential_revision: revision })
   }
@@ -214,7 +224,7 @@ const check = name => { passed++; console.log(`PASS ${name}`) }
 try {
   await start()
   check('RPC v7 handshake uses SDK default stage budgets')
-  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 22); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
+  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 23); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
   const largeContext = { method: 'GET', uri: '/plugin/api/jobs', http_version: 'HTTP/1.1', headers: [{ name: 'x-fixture', value: Buffer.alloc(70000, 'x').toString('base64') }], peer_addr: null, client_ip: null }
   const contextual = await call('management.handle', { method: 'GET', path: 'api/jobs', query: '', content_type: null, headers: [] }, Buffer.alloc(0), 'management', largeContext)
   assert.equal(contextual.result.status, 200); assert.ok(!contextual.payload.includes('fixture-private-context')); check('RPC v7 carries large request context separately from metadata and business JSON')
@@ -294,6 +304,65 @@ try {
     } else { assert.equal(job(id).status, 'review'); assert.equal(saves.length, beforeSave); assert.deepEqual(a, original) }
   }
   check('Verified original-workspace tokens write without disabling; subject must match the principal or previously saved ID token')
+  const longEmail = `same_long_email@${'a'.repeat(61)}.${'b'.repeat(61)}.${'c'.repeat(61)}.example.com`
+  for (const [id, initialName, email, expectedName] of [
+    ['same_unnamed', '', 'same_unnamed@example.com', 'same_unnamed@example.com'],
+    ['same_long_email', ' ', longEmail, 'OpenAI OAuth'],
+  ]) {
+    const a = fallbackAccount(id)
+    a.name = initialName; a.email = email; a.notes = `${email}----fixture-password----GEZDGNBVGY3TQOJQ`
+    const before = structuredClone(a), calls = [saves.length, disables.length, importUpdates.length]
+    await submit([id]); const done = await finish(id)
+    assert.equal(done.status, 'success', done.message)
+    assert.deepEqual(a, { ...before, name: expectedName, planType: 'plus', status: 'normal' })
+    assert.equal(credentials.get(id).facts.name, expectedName)
+    assert.deepEqual([saves.length, disables.length, importUpdates.length], [calls[0] + 1, calls[1], calls[2]])
+  }
+  check('Blank names use the account email or a bounded fallback in the same credential save')
+  for (const [id, status, message] of [
+    ['same_quota', 'success', /新授权已写回/],
+    ['same_disabled', 'success', /新授权已写回/],
+    ['same_expired', 'review', /凭据状态.*未就绪/],
+    ['same_review', 'review', /回执格式不符.*凭据版本未变化/],
+    ['same_conflict', 'review', /凭据版本已变化（conflict）.*读回时凭据版本未变化/],
+    ['same_lost_receipt', 'success', /新授权已写回/],
+    ['same_other_tokens', 'review', /回执格式不符.*读回的凭据或身份不一致/],
+  ]) {
+    const a = fallbackAccount(id); if (id === 'same_disabled') a.enabled = false
+    if (id === 'same_conflict' || id === 'same_lost_receipt') a.name = ''
+    const attempts = saves.length
+    await submit([id]); const done = await finish(id)
+    assert.equal(done.status, status); assert.match(done.message, message)
+    assert.deepEqual(done.workspaceChoices, [{ id: 'original-workspace' }, { id: 'alternate-workspace' }])
+    if (id === 'same_conflict') { assert.equal(a.name, ''); assert.equal(revisions.get(id), 1) }
+    if (id === 'same_lost_receipt') {
+      assert.equal(a.name, a.email)
+      assert.ok(done.logs.some(log => /宿主保存出错（fault）.*已读回核实/.test(log.message)))
+    }
+    await tick(); assert.equal(saves.length, attempts + 1)
+  }
+  check('Writeback reconciles failed receipts through credential readback, identifies conflicts without leaking fault text, and never replays a save')
+  for (const [id, workspaceId, confirmation] of [
+    ['same_manual', 'original-workspace', 'reauth_original_workspace'],
+    ['force_manual', 'alternate-workspace', 'replace_workspace_and_disable'],
+  ]) {
+    const a = fallbackAccount(id), s = saves.length, d = disables.length, c = completes.length
+    const detection = { accountIds: [id], requestId: randomUUID() }
+    assert.equal((await request('workspace-detect', detection)).status, 200)
+    assert.equal((await request('workspace-detect', detection)).status, 200)
+    const source = await finish(id)
+    assert.equal(source.step, 'workspace_detected')
+    assert.deepEqual(source.workspaceChoices, [{ id: 'original-workspace', name: 'Current Team' }, { id: 'alternate-workspace', name: 'Other Team' }])
+    assert.deepEqual([saves.length, disables.length, completes.length], [s, d, c])
+    const payload = { sourceRequestId: source.requestId, workspaceId, requestId: randomUUID(), confirmation }
+    const mismatch = id === 'same_manual' ? 'alternate-workspace' : 'original-workspace'
+    assert.equal((await request('force-submit', { ...payload, workspaceId: mismatch })).status, 400)
+    assert.equal((await request('force-submit', payload)).status, 200)
+    assert.equal((await finish(id)).status, 'success')
+    assert.equal(a.accountId, workspaceId); assert.equal(a.enabled, id === 'same_manual')
+    assert.deepEqual([saves.length, disables.length, completes.length], [s + 1, d + (a.enabled ? 0 : 1), c])
+  }
+  check('Detection never writes credentials and explicit choices apply the correct scheduling behavior')
   for (const id of ['fb_good', 'fb_disabled', 'fb_already_free']) {
     const a = fallbackAccount(id)
     if (id === 'fb_disabled') a.enabled = false
@@ -323,11 +392,12 @@ try {
   check('Concurrent settings/credential changes and in-flight work stop before Free recovery mutations')
   for (const id of ['fb_disable_failure', 'fb_disable_race', 'fb_inflight_race', 'fb_save_failure', 'fb_uncertain', 'fb_postcheck']) {
     const a = fallbackAccount(id), s = saves.length
-    await submit([id]); assert.equal((await finish(id)).status, 'review')
+    await submit([id]); const done = await finish(id)
+    assert.equal(done.status, id === 'fb_uncertain' ? 'success' : 'review')
     if (!['fb_disable_failure', 'fb_postcheck'].includes(id)) assert.equal(a.enabled, false)
     if (['fb_disable_failure', 'fb_disable_race', 'fb_inflight_race'].includes(id)) assert.equal(saves.length, s)
     const count = saves.length, d = disables.length; await tick(); await tick(); assert.equal(saves.length, count); assert.equal(disables.length, d)
-    check(`${id}: partial or uncertain mutation requires review and is never replayed`)
+    check(`${id}: partial results are reconciled without replaying any mutation`)
   }
   for (const id of ['force_good', 'force_wrong_user', 'force_wrong_workspace', 'force_changed', 'force_disabled', 'force_no_confirmation']) {
     const a = fallbackAccount(id); if (id === 'force_disabled') a.enabled = false

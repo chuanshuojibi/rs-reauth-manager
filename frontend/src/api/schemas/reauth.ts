@@ -18,6 +18,7 @@ function account(value: unknown): value is Account {
   return isRecord(value) && typeof value.id === 'string' && typeof value.name === 'string'
     && nullableString(value.email) && nullableString(value.planType) && nullableString(value.proxy)
     && nullableString(value.accessTokenExpiresAt) && typeof value.enabled === 'boolean'
+    && (value.workspaceId === undefined || nullableString(value.workspaceId))
     && typeof value.notesValid === 'boolean' && typeof value.status === 'string'
     && Array.isArray(value.groups) && value.groups.every(group => isRecord(group) && typeof group.id === 'string' && typeof group.name === 'string')
 }
@@ -27,8 +28,8 @@ function job(value: unknown): value is Job {
     && (value.label === undefined || typeof value.label === 'string' && value.label.length <= 254)
     && typeof value.status === 'string' && ['queued', 'running', 'success', 'failed', 'review', 'interrupted', 'cancelled'].includes(value.status)
     && nullableTime(value.startedAt) && nullableTime(value.finishedAt)
-    && (value.kind === undefined || typeof value.kind === 'string' && ['', 'reauth', 'import', 'logout'].includes(value.kind))
-    && (value.workspaceChoices === undefined || Array.isArray(value.workspaceChoices) && value.workspaceChoices.length <= 30 && value.workspaceChoices.every(w => isRecord(w) && typeof w.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(w.id) && (w.name === undefined || typeof w.name === 'string' && w.name.length <= 80)))
+    && (value.kind === undefined || typeof value.kind === 'string' && ['', 'reauth', 'import', 'logout', 'workspace'].includes(value.kind))
+    && (value.workspaceChoices === undefined || Array.isArray(value.workspaceChoices) && value.workspaceChoices.length <= 30 && value.workspaceChoices.every(w => isRecord(w) && typeof w.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(w.id) && (w.name === undefined || typeof w.name === 'string' && [...w.name].length <= 80)))
     && (value.forceWorkspaceId === undefined || nullableString(value.forceWorkspaceId))
     && (value.logs === undefined || Array.isArray(value.logs) && value.logs.length <= 100 && value.logs.every(log => isRecord(log) && typeof log.at === 'number' && Number.isSafeInteger(log.at) && log.at >= 0 && typeof log.message === 'string' && log.message.length <= 1000))
 }

@@ -303,7 +303,8 @@ impl Runtime {
                     }
                     Some(
                         "complete" | "free_fallback" | "forced_workspace" | "forced_free"
-                        | "logout_complete" | "email_complete" | "original_workspace" | "error",
+                        | "logout_complete" | "email_complete" | "original_workspace"
+                        | "workspace_choices" | "error",
                     ) => {
                         data.result = Some(value);
                         break;

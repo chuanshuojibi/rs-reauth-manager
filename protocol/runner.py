@@ -109,16 +109,22 @@ def run(data):
     target = str(data.get("accountId") or "")
     forced = data.get("forceWorkspaceId")
     forced_free = data.get("forceFree") is True
+    detect_workspaces = data.get("detectWorkspaces") is True
+    require_original = data.get("requireOriginalWorkspace") is True
     if forced is not None and (not isinstance(forced, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", forced) or forced == target):
         raise ValueError("workspace")
 
     class PhoneVerificationRequired(RuntimeError):
         pass
 
+    class WorkspacesDetected(Exception):
+        pass
+
     class BoundOAuthClient(LoginFlowMixin, OAuthClient):
         bound_workspace = False
         selected_workspace = forced or target
         workspace_candidates = []
+        observed_workspaces = {}
         unbound_workspace = False
         last_attempt = None
         failed_authorization = None
@@ -216,9 +222,25 @@ def run(data):
 
         def _remember_workspace(self, value):
             value = str(value or '').strip()
-            if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value) and value != target and value not in self.workspace_candidates:
+            if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value) and value not in self.workspace_candidates and len(self.workspace_candidates) < 30:
                 self.workspace_candidates.append(value)
             return value
+
+        def available_workspaces(self, html_text=""):
+            excluded = target if importing else None
+            choices = workspace_choices(self._decode_oauth_session_cookie(), excluded)
+            for item in choices:
+                if item["id"] in self.observed_workspaces or len(self.observed_workspaces) < 30:
+                    if item.get("name") or item["id"] not in self.observed_workspaces:
+                        self.observed_workspaces[item["id"]] = item
+            if html_text and not choices:
+                for value in workspace_ids(html_text, prefer_list=True):
+                    self._remember_workspace(value)
+            result = list(self.observed_workspaces.values())
+            for value in self.workspace_candidates:
+                if value != excluded and value not in self.observed_workspaces and len(result) < 30:
+                    result.append({"id": value})
+            return result
 
         def _extract_workspace_id_from_session(self):
             selected = self.selected_workspace
@@ -270,8 +292,13 @@ def run(data):
                 return ""
             raise ValueError("workspace")
 
-        def _select_workspace_for_callback(self, *args, **kwargs):
-            result = super()._select_workspace_for_callback(*args, **kwargs)
+        def _select_workspace_for_callback(self, current_url="", html_text="", *args, **kwargs):
+            if not importing:
+                choices = self.available_workspaces(html_text)
+                if detect_workspaces:
+                    self.trace('workspace_candidates', stage='workspace', source='session' if self.observed_workspaces else 'page', count=len(choices))
+                    raise WorkspacesDetected()
+            result = super()._select_workspace_for_callback(current_url, html_text, *args, **kwargs)
             if result and any(result):
                 self.bound_workspace = True
             return result
@@ -346,20 +373,35 @@ def run(data):
             return result
 
         def fallback(personal):
+            if require_original:
+                raise ValueError("workspace")
             if not data.get("userId"):
                 raise ValueError("fallback_identity")
             oauth.bound_workspace = False
             tokens = recover_free(oauth, chat, authorize_url, data, personal, authorize)
-            emit("free_fallback", workspaceId=personal, originalWorkspaceId=target, originalWorkspaceUnavailable=True, tokens=tokens)
+            emit("free_fallback", workspaceId=personal, originalWorkspaceId=target, originalWorkspaceUnavailable=True, tokens=tokens, workspaces=oauth.available_workspaces())
 
         try:
+            if detect_workspaces:
+                try:
+                    result = authorize(authorize_url, state)
+                except WorkspacesDetected:
+                    pass
+                else:
+                    if not isinstance(result, dict) or result.get("ok") is not True:
+                        emit('error', **oauth.failed_authorization)
+                        return
+                    if result.get("state") != state or not result.get("code"):
+                        raise ValueError("state")
+                emit("workspace_choices", workspaces=oauth.available_workspaces())
+                return
             if forced_free:
                 tokens, workspace = recover_unbound_free(oauth, chat, authorize_url, data, authorize)
-                emit("forced_free", workspaceId=workspace, originalWorkspaceId=target, administratorConfirmed=True, tokens=tokens)
+                emit("forced_free", workspaceId=workspace, originalWorkspaceId=target, administratorConfirmed=True, tokens=tokens, workspaces=oauth.available_workspaces())
                 return
             if forced:
                 tokens = recover_free(oauth, chat, authorize_url, data, forced, authorize, force=True)
-                emit("forced_workspace", workspaceId=forced, originalWorkspaceId=target, administratorConfirmed=True, tokens=tokens)
+                emit("forced_workspace", workspaceId=forced, originalWorkspaceId=target, administratorConfirmed=True, tokens=tokens, workspaces=oauth.available_workspaces())
                 return
             login_url, login_state, verifier = authorize_url, state, None
             user = data.get("userId")
@@ -394,7 +436,7 @@ def run(data):
                     if isinstance(retry, dict) and retry.get("ok") is True and retry.get("state") == login_state and isinstance(retry.get("code"), str) and retry["code"]:
                         result = retry
                     else:
-                        emit('error', **(oauth.failed_authorization or describe_failure(retry, attempt=oauth.last_attempt)))
+                        emit('error', **(oauth.failed_authorization or describe_failure(retry, attempt=oauth.last_attempt)), workspaces=oauth.available_workspaces())
                         return
             if not oauth.workspace_matches():
                 if importing:
@@ -407,23 +449,18 @@ def run(data):
                 oauth.trace('original_verify', stage='identity')
                 tokens = oauth._exchange_code_for_tokens(result["code"], verifier, chat.ua, chat.impersonate)
                 tokens = verify_free_tokens(tokens, email, user, target, force=True)
-                emit("original_workspace", workspaceId=target, originalWorkspaceId=target, tokens=tokens)
+                emit("original_workspace", workspaceId=target, originalWorkspaceId=target, tokens=tokens, workspaces=oauth.available_workspaces())
                 return
             callback = urlunsplit((redirect.scheme, redirect.netloc, redirect.path, urlencode({"state": state, "code": result["code"]}), ""))
-            emit("complete", callbackUrl=callback)
+            choices = [] if importing else oauth.available_workspaces()
+            emit("complete", callbackUrl=callback, **({"workspaces": choices} if len(choices) > 1 else {}))
         except ValueError as exc:
             if oauth.failed_authorization is not None:
                 emit('error', **oauth.failed_authorization)
                 return
             if str(exc) != "workspace":
                 raise
-            choices = workspace_choices(oauth._decode_oauth_session_cookie(), target)
-            known = {item["id"] for item in choices}
-            for value in getattr(oauth, "workspace_candidates", []):
-                if value not in known and len(choices) < 30:
-                    choices.append({"id": value})
-                    known.add(value)
-            emit("error", code="workspace", workspaces=choices)
+            emit("error", code="workspace", workspaces=oauth.available_workspaces())
         except Exception as exc:
             emit('error', **describe_failure(attempt=oauth.last_attempt, exception=exc))
     finally:

@@ -1,6 +1,6 @@
 [package]
 name = "reauth-manager"
-version = "0.14.20"
+version = "0.14.23"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"

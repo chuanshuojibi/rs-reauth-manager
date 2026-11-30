@@ -6,9 +6,9 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gateway_plugin_sdk::{
-    PluginFault,
+    ErrorCode, PluginFault,
     call::host::{AuthCredential, AuthSaveRequest, AuthSaveResult},
-    client::HostClient,
+    client::{HostClient, SessionError},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -125,12 +125,39 @@ fn unchanged(a: &Value, snapshot: &Value, expected: &Value) -> Result<(), Plugin
     Ok(())
 }
 
+fn save_error(error: SessionError) -> &'static str {
+    match error {
+        SessionError::Remote(error) => match error.code {
+            ErrorCode::Conflict if error.message == "数据已更新，请刷新后再操作" => {
+                "凭据版本已变化（conflict）"
+            }
+            ErrorCode::Conflict => "宿主报告账号状态或身份冲突（conflict）",
+            ErrorCode::InvalidInput => "宿主拒绝保存参数（invalid_input）",
+            ErrorCode::PermissionDenied => "宿主拒绝保存权限（permission_denied）",
+            ErrorCode::Rejected => "宿主拒绝保存请求（rejected）",
+            ErrorCode::Unsupported => "宿主不支持保存接口（unsupported）",
+            ErrorCode::Upstream => "宿主报告上游操作失败（upstream）",
+            ErrorCode::Fault if error.message == "存储服务暂不可用" => {
+                "宿主报告存储暂不可用（fault）"
+            }
+            ErrorCode::Fault => "宿主保存出错（fault）",
+            ErrorCode::Timeout => "宿主保存超时（timeout）",
+            ErrorCode::Cancelled => "宿主取消保存调用（cancelled）",
+            ErrorCode::Uncertain => "宿主报告保存结果不确定（uncertain）",
+            ErrorCode::Capacity => "宿主报告容量限制（capacity）",
+        },
+        SessionError::Timeout => "等待宿主保存回执超时",
+        SessionError::Cancelled => "保存调用被取消",
+        _ => "保存回执传输异常",
+    }
+}
+
 pub async fn commit(
     host: &HostClient,
     id: &str,
     snapshot: &Value,
     output: &Value,
-) -> Result<(), PluginFault> {
+) -> Result<Option<&'static str>, PluginFault> {
     let original = &snapshot["settings"];
     let (identity, access) = validate(output, original)?;
     let current = detail(host, id).await?;
@@ -215,64 +242,98 @@ pub async fn commit(
         .await
         .map_err(|_| fault("停止调度结果待核对，尚未提交工作区授权，请检查原账号"))?;
     }
-    let result = async {
-        let mut disabled = original.clone();
-        if !same_workspace {
-            disabled["enabled"] = json!(false);
-        }
-        unchanged(&detail(host, id).await?, snapshot, &disabled)?;
-        let result: AuthSaveResult = auth_call(
-            host,
-            "host.auth.save",
-            &AuthSaveRequest::Replace {
-                account_id: id.into(),
-                credential_revision: credential.credential_revision,
-                facts,
-            },
-            "工作区授权提交结果不确定",
-        )
-        .await?;
-        if result.account_id != id || result.credential_revision <= credential.credential_revision {
-            return Err(fault("工作区授权写回版本未确认"));
-        }
-        let after = detail(host, id).await?;
-        let mut expected = disabled;
-        expected["accountId"] = output["workspaceId"].clone();
-        expected["planType"] = json!(plan);
-        if settings(&after) != expected
-            || after["_credentialRevision"] != result.credential_revision
-            || after["status"] != "normal"
-            || after["hasRefreshToken"] != true
-        {
-            return Err(fault("工作区授权写回后的账号状态未确认"));
-        }
-        let saved: AuthCredential = auth_call(
-            host,
-            "host.auth.get",
-            &json!({"account_id":id}),
-            "工作区授权凭据读回失败",
-        )
-        .await?;
-        if saved.account_id != id
-            || saved.provider_id != "openai"
-            || saved.credential_revision != result.credential_revision
-            || saved.facts.plan_type.as_deref() != Some(plan.as_str())
-            || saved.facts.upstream_account_id.as_deref() != output["workspaceId"].as_str()
-            || saved.facts.upstream_user_id.as_deref() != original["userId"].as_str()
-            || ["access_token", "refresh_token", "id_token"]
-                .iter()
-                .any(|k| saved.facts.material.get(*k) != output["tokens"].get(*k))
-        {
-            return Err(fault("工作区授权凭据写回未确认"));
-        }
-        Ok(())
+    let mut expected = original.clone();
+    if !same_workspace {
+        expected["enabled"] = json!(false);
     }
-    .await;
-    result.map_err(|_: PluginFault| {
-        fault(if same_workspace {
-            "原工作区授权写回未确认，请人工核对；不会自动重试"
-        } else {
-            "已执行停止调度，但工作区授权写回未确认，请人工核对；不会自动重试"
-        })
+    let before = detail(host, id)
+        .await
+        .map_err(|_| fault("提交前读取账号状态失败，尚未提交工作区授权，请核对账号"))?;
+    unchanged(&before, snapshot, &expected)?;
+    if facts.name.trim().is_empty() {
+        // CPR 的 host.auth.save 要求名称非空且最多 200 字节。
+        facts.name = facts
+            .email
+            .as_deref()
+            .filter(|email| email.len() <= 200)
+            .unwrap_or("OpenAI OAuth")
+            .to_owned();
+        expected["name"] = json!(&facts.name);
+    }
+    let revision_before = credential.credential_revision;
+    let payload = serde_json::to_vec(&AuthSaveRequest::Replace {
+        account_id: id.into(),
+        credential_revision: revision_before,
+        facts,
     })
+    .map_err(|_| fault("工作区授权保存请求编码失败，尚未提交"))?;
+    let receipt = match host.call("host.auth.save", json!({}), payload).await {
+        Ok(reply) => serde_json::from_slice::<AuthSaveResult>(&reply.payload)
+            .map_err(|_| "宿主保存回执格式不符"),
+        Err(error) => Err(save_error(error)),
+    };
+    let (ack_revision, receipt_error) = match receipt {
+        Ok(receipt) if receipt.account_id != id => {
+            return Err(fault(
+                "宿主保存回执中的账号 ID 不一致，请人工核对，不会自动重试",
+            ));
+        }
+        Ok(receipt) if receipt.credential_revision > revision_before => {
+            (Some(receipt.credential_revision), None)
+        }
+        Ok(_) => (None, Some("宿主保存回执未返回新凭据版本")),
+        Err(error) => (None, Some(error)),
+    };
+    let review = |message: &str| match receipt_error {
+        Some(reason) => fault(&format!("{reason}，{message}，请人工核对，不会自动重试")),
+        None => fault(&format!(
+            "工作区授权已提交，{message}，请人工核对，不会自动重试"
+        )),
+    };
+    // 只读核对也覆盖宿主已提交事务但未返回有效回执的情况
+    let after = detail(host, id).await.map_err(|_| review("读回账号失败"))?;
+    let revision_after = after["_credentialRevision"]
+        .as_u64()
+        .ok_or_else(|| review("读回的凭据版本无效"))?;
+    if revision_after == revision_before && ack_revision.is_none() {
+        return Err(review("读回时凭据版本未变化"));
+    }
+    expected["accountId"] = output["workspaceId"].clone();
+    expected["planType"] = json!(plan);
+    if settings(&after) != expected
+        || revision_after <= revision_before
+        || ack_revision.is_some_and(|revision| revision != revision_after)
+    {
+        return Err(review("读回的账号配置或凭据版本不一致"));
+    }
+    // 额度、限流和停用影响调度状态，授权写回以独立的凭据状态及读回为准。
+    let ready = after["_credentialState"]
+        .as_str()
+        .map_or(after["status"] == "normal", |state| state == "ready");
+    if !ready || after["hasRefreshToken"] != true {
+        return Err(review("宿主的凭据状态或刷新令牌标记未就绪"));
+    }
+    let saved: AuthCredential = auth_call(
+        host,
+        "host.auth.get",
+        &json!({"account_id":id}),
+        "凭据读回失败",
+    )
+    .await
+    .map_err(|_| review("凭据读回失败"))?;
+    if saved.account_id != id
+        || saved.provider_id != "openai"
+        || saved.credential_revision != revision_after
+        || saved.facts.plan_type.as_deref() != Some(plan.as_str())
+        || saved.facts.upstream_account_id.as_deref() != output["workspaceId"].as_str()
+        || saved.facts.upstream_user_id.as_deref() != original["userId"].as_str()
+        || saved.facts.email.as_deref() != original["email"].as_str()
+        || !saved.facts.has_refresh_token
+        || ["access_token", "refresh_token", "id_token"]
+            .iter()
+            .any(|k| saved.facts.material.get(*k) != output["tokens"].get(*k))
+    {
+        return Err(review("读回的凭据或身份不一致"));
+    }
+    Ok(receipt_error)
 }

@@ -22,6 +22,7 @@ export const api = {
   logout: (accountIds: string[], requestId: string) => request('POST', 'api/logout', { accountIds, requestId, confirmation: 'logout_all_and_disable' }).then(parseJobs),
   cancel: (requestId: string | null = null) => request('POST', 'api/cancel', { requestId }).then(parseJobs),
   tick: () => request('POST', 'api/tick', {}).then(parseTick),
-  forceSubmit: (sourceRequestId: string, workspaceId: string, requestId: string) => request('POST', 'api/force-submit', { sourceRequestId, workspaceId, requestId, confirmation: 'replace_workspace_and_disable' }).then(parseJobs),
+  detectWorkspaces: (accountId: string, requestId: string) => request('POST', 'api/workspace-detect', { accountIds: [accountId], requestId }).then(parseJobs),
+  forceSubmit: (sourceRequestId: string, workspaceId: string, requestId: string, originalWorkspace = false) => request('POST', 'api/force-submit', { sourceRequestId, workspaceId, requestId, confirmation: originalWorkspace ? 'reauth_original_workspace' : 'replace_workspace_and_disable' }).then(parseJobs),
   freeFallback: (sourceRequestId: string, requestId: string) => request('POST', 'api/free-fallback', { sourceRequestId, requestId, confirmation: 'fallback_free_and_disable' }).then(parseJobs),
 }

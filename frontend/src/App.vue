@@ -6,7 +6,7 @@ import AutomationPage from './components/AutomationPage.vue'
 import ImportPage from './components/ImportPage.vue'
 import EmailChangePage from './components/EmailChangePage.vue'
 import JobLogs from './components/JobLogs.vue'
-import { Search, RefreshCw, KeyRound, Square, X, LogOut, CircleCheck, ListChecks, Settings2, UserPlus, Inbox, Hourglass, CircleX, ShieldAlert } from '@lucide/vue'
+import { Search, RefreshCw, KeyRound, Square, X, LogOut, CircleCheck, ListChecks, Settings2, UserPlus, Inbox, Hourglass, CircleX, ShieldAlert, Layers } from '@lucide/vue'
 import { ZConfigProvider } from '@codex-proxy/ui/config-provider'
 import { zhHans } from '@codex-proxy/ui/locale'
 import { ZButton } from '@codex-proxy/ui/button'
@@ -27,7 +27,7 @@ import { api } from './api'
 import type { Account } from './types'
 
 const section = ref<'accounts' | 'config' | 'import' | 'email'>('accounts')
-const { accounts, jobs, selected, loading, busy, enabled, error, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageSelected, pageIndeterminate, loaded, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback } = useReauthManager()
+const { accounts, jobs, selected, loading, busy, enabled, error, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageSelected, pageIndeterminate, loaded, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback } = useReauthManager()
 const logRequestId = ref('')
 const logJob = computed(() => jobs.value.find(job => job.requestId === logRequestId.value))
 const showLogs = computed({ get: () => !!logRequestId.value, set: value => { if (!value) logRequestId.value = '' } })
@@ -53,7 +53,7 @@ async function submitReauthEmailCode() {
   }
 }
 const statusOptions = [{ value: 'all', label: '全部状态' }, { value: 'error', label: '账号异常' }, { value: 'ready', label: '可重新授权' }, { value: 'active', label: '处理中' }, { value: 'failed', label: '本次未完成' }, { value: 'success', label: '本次成功' }, { value: 'invalid', label: '备注待检查' }, { value: 'disabled', label: '已停用' }]
-const baseColumns: TableColumn<Account>[] = [{ key: 'select', label: '', width: 48 }, { key: 'identity', label: '账号', kind: 'identity', minWidth: 300 }, { key: 'status', label: '账号状态', width: 120 }, { key: 'credentials', label: '授权条件', minWidth: 210 }, { key: 'result', label: '最近操作', minWidth: 230 }, { key: 'actions', label: '操作', kind: 'actions', width: 250 }]
+const baseColumns: TableColumn<Account>[] = [{ key: 'select', label: '', width: 48 }, { key: 'identity', label: '账号', kind: 'identity', minWidth: 300 }, { key: 'status', label: '账号状态', width: 120 }, { key: 'credentials', label: '授权条件', minWidth: 210 }, { key: 'result', label: '最近操作', minWidth: 230 }, { key: 'actions', label: '操作', kind: 'actions', width: 304 }]
 const compactColumns = baseColumns.filter(column => ['select', 'identity', 'actions'].includes(column.key))
 const failedStates = ['failed', 'review', 'interrupted']
 const tiles = computed(() => [
@@ -157,8 +157,8 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
           </template>
           <template #actions="{ row }">
             <div class="account-actions">
-              <ZButton v-if="canForce(row)" size="small" type="danger" :disabled="!enabled || busy" @click="openForce(row)">强制写回</ZButton>
-              <ZButton v-else-if="canFreeFallback(row)" size="small" type="warning" :disabled="!enabled || busy" @click="openFreeFallback(row)">退回 Free</ZButton>
+              <ZButton v-if="ready(row)" size="small" variant="plain" :disabled="!enabled || busy" :title="canForce(row) ? '选择工作区' : '检测工作区'" :aria-label="`${canForce(row) ? '选择' : '检测'}工作区 ${row.email || row.name}`" @click="canForce(row) ? openForce(row) : detectWorkspaces(row)"><template #icon><Layers :size="15" /></template><span class="action-label">{{ canForce(row) ? '选择工作区' : '检测工作区' }}</span></ZButton>
+              <ZButton v-if="canFreeFallback(row)" size="small" type="warning" title="退回 Free" :aria-label="`退回 Free ${row.email || row.name}`" :disabled="!enabled || busy" @click="openFreeFallback(row)"><template #icon><KeyRound :size="15" /></template><span class="action-label">退回 Free</span></ZButton>
               <ZButton v-else-if="isActive(jobOf(row))" size="small" :disabled="busy" title="取消该账号" :aria-label="`取消 ${row.email || row.name}`" @click="cancel(jobOf(row))"><template #icon><Square :size="14" /></template><span class="action-label">取消</span></ZButton>
               <ZButton v-else size="small" type="primary" variant="plain" title="重新授权并写回原账号" :aria-label="`重新授权 ${row.email || row.name}`" :disabled="!enabled || !ready(row) || busy" @click="confirm([row])"><template #icon><KeyRound :size="15" /></template><span class="action-label">重新授权</span></ZButton>
               <ZButton class="logout-action" size="small" type="danger" variant="plain" title="退出所有登录" :disabled="!enabled || !logoutReady(row) || busy" :aria-label="`退出所有登录 ${row.email || row.name}`" @click="confirmLogout([row])"><template #icon><LogOut :size="15" /></template><span class="logout-label">退出登录</span></ZButton>
@@ -180,18 +180,20 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
       <p>重新登录以下 {{ targets.length }} 个账号，新授权将写回原账号</p><ul class="targets"><li v-for="a in targets" :key="a.id">{{ a.email || a.name }}<span v-if="!a.enabled">已停用</span></li></ul><ul class="hints muted"><li>保留分组和账号代理，通常保留启用状态</li><li>确认原工作区失效时，切回同一用户的 Free 并停止调度</li><li>密码、2FA 密钥和 RT 不在页面展示</li></ul><p v-if="error" class="danger">{{ error }}</p>
       <template #footer><ZButton :disabled="busy" @click="showConfirm = false">取消</ZButton><ZButton type="primary" :loading="busy" :disabled="!enabled" @click="submit"><template #icon><KeyRound :size="16" /></template>确认重新授权</ZButton></template>
     </ZDialog>
-    <ZDialog v-model="showForce" type="danger" title="强制写回其他工作区" width="34rem" :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy">
+    <ZDialog v-model="showForce" title="选择登录工作区" width="34rem" :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy">
       <p class="dialog-target">{{ forceTarget?.email || forceTarget?.name }}</p>
-      <template v-if="forceSource?.workspaceChoices?.length">
-        <p>请选择要写入原账号的其他工作区</p>
-        <ZSelect v-model="forceWorkspace" :options="forceSource.workspaceChoices.map(w => ({ value: w.id, label: w.name ? `${w.name}（${w.id}）` : w.id }))" aria-label="目标工作区" />
-        <Notice tone="danger">将重新登录并替换原账号的工作区及授权，套餐以新授权为准，写回前会停止该账号调度</Notice>
-        <p class="muted">仍需验证同一邮箱和用户，保留分组、代理、备注及其他配置，不显示 RT</p>
-        <ZCheckbox v-model="forceConfirmed" class="force-confirm" :disabled="busy" label="我确认使用所选工作区的 RT 替换原授权，并停止该账号调度" />
+      <ZSelect v-model="forceWorkspace" :disabled="busy" :options="(forceSource?.workspaceChoices || []).map(w => ({ value: w.id, label: (w.name ? `${w.name}（${w.id}）` : w.id) + (w.id === forceTarget?.workspaceId ? ' · 当前工作区' : '') }))" aria-label="目标工作区" />
+      <p v-if="selectsOriginalWorkspace">将重新登录当前工作区，并沿用该账号的调度设置</p>
+      <template v-else-if="forceWorkspace">
+        <Notice tone="danger">将重新登录所选工作区，用新授权替换原账号的工作区及套餐，并在写回前停止调度</Notice>
+        <ZCheckbox v-model="forceConfirmed" class="force-confirm" :disabled="busy" label="我确认替换原授权并停止该账号调度" />
       </template>
-      <p v-else class="muted">旧任务未记录可用工作区，请先重新检测，取得工作区列表后再选择并确认强制写回</p>
       <p v-if="error" class="danger" role="alert">{{ error }}</p>
-      <template #footer><ZButton :disabled="busy" @click="showForce = false">取消</ZButton><ZButton v-if="!forceSource?.workspaceChoices?.length" :disabled="busy || !forceTarget" @click="showForce = false; forceTarget && confirm([forceTarget])">重新检测工作区</ZButton><ZButton v-else type="danger" :loading="busy" :disabled="!enabled || busy || !forceConfirmed || !forceWorkspace" @click="submitForce">确认替换并停止调度</ZButton></template>
+      <template #footer>
+        <ZButton :disabled="busy" @click="showForce = false">取消</ZButton>
+        <ZButton :disabled="!enabled || busy || !forceTarget" @click="forceTarget && detectWorkspaces(forceTarget)">重新检测</ZButton>
+        <ZButton :type="forceWorkspace && !selectsOriginalWorkspace ? 'danger' : 'primary'" :loading="busy" :disabled="!enabled || busy || !forceWorkspace || (!selectsOriginalWorkspace && !forceConfirmed)" @click="submitForce">{{ forceWorkspace && !selectsOriginalWorkspace ? '确认替换并停止调度' : '确认登录' }}</ZButton>
+      </template>
     </ZDialog>
     <ZDialog v-model="showFreeFallback" type="warning" title="退回同一用户 Free" width="34rem" :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy">
       <p class="dialog-target">{{ freeTarget?.email || freeTarget?.name }}</p>

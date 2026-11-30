@@ -50,7 +50,9 @@ if data['email'].startswith('reauth_email'):
     assert data['mode'] == 'reauth'
     print(json.dumps({'event': 'step', 'step': 'reauth_email_code'}), flush=True)
     assert json.loads(sys.stdin.readline()) == {'code': '654321'}
-if data["email"].startswith("slow"):
+if data.get("detectWorkspaces"):
+    print(json.dumps({"event": "workspace_choices", "workspaces": [{"id": "original-workspace", "name": "Current Team"}, {"id": "alternate-workspace", "name": "Other Team"}]}), flush=True)
+elif data["email"].startswith("slow"):
     time.sleep(60)
 elif data["email"].startswith("failed"):
     print(json.dumps({"event": "error", "code": "password"}), flush=True)
@@ -97,7 +99,7 @@ elif data["email"].startswith(("fb_", "force_", "free_fallback_no_candidates", "
     token = "fixture." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=') + ".signature"
     output = {"event": "free_fallback", "workspaceId": "personal-workspace", "originalWorkspaceId": data["accountId"], "originalWorkspaceUnavailable": name != "fb_proof", "tokens": {"access_token": token, "id_token": token, "refresh_token": "fallback-private-rt"}}
     if name.startswith('same_'):
-        output.update(event='original_workspace', workspaceId=data['accountId'])
+        output.update(event='original_workspace', workspaceId=data['accountId'], workspaces=[{"id": "original-workspace"}, {"id": "alternate-workspace"}])
         if name == 'same_wrong_subject':
             claims['sub'] = 'wrong-subject'
             token = "fixture." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=') + ".signature"

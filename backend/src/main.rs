@@ -40,6 +40,8 @@ struct Job {
     workspace_choices: Vec<WorkspaceChoice>,
     #[serde(default)]
     force_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_original_workspace_id: Option<String>,
     #[serde(default)]
     free_fallback: bool,
     #[serde(default)]
@@ -69,6 +71,7 @@ impl Job {
             finished_at: None,
             workspace_choices: vec![],
             force_workspace_id: None,
+            selection_original_workspace_id: None,
             free_fallback: false,
             kind: "reauth".into(),
             automatic,
@@ -280,6 +283,7 @@ fn registration() -> ManagementRegistration {
             ("POST", "api/cancel"),
             ("POST", "api/tick"),
             ("POST", "api/runtime-check"),
+            ("POST", "api/workspace-detect"),
             ("POST", "api/force-submit"),
             ("POST", "api/free-fallback"),
         ]
@@ -371,6 +375,7 @@ async fn detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
         return Err(fault("账号凭据版本匹配失败"));
     }
     a["_credentialRevision"] = runtime["credential_revision"].clone();
+    a["_credentialState"] = runtime["credential_state"].clone();
     a["_proxyBinding"] = proxies::binding(host, &a).await?;
     Ok(a)
 }
@@ -438,7 +443,7 @@ async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
                     },
                 )
                 .collect::<Result<Vec<_>, _>>()?;
-            rows.push(json!({"id":a["id"],"name":a["name"],"email":a["email"],"enabled":a["enabled"],"planType":a["planType"],"status":a["status"],"accessTokenExpiresAt":a["accessTokenExpiresAt"],"proxy":a["outboundProxyEndpoint"],"notesValid":notes_valid(a),"groups":groups}));
+            rows.push(json!({"id":a["id"],"name":a["name"],"email":a["email"],"enabled":a["enabled"],"planType":a["planType"],"status":a["status"],"accessTokenExpiresAt":a["accessTokenExpiresAt"],"proxy":a["outboundProxyEndpoint"],"notesValid":notes_valid(a),"groups":groups,"workspaceId":a["accountId"]}));
         }
         if items.len() < 100 {
             return Ok(json!({"accounts":rows}));
@@ -472,7 +477,7 @@ impl Manager {
         for job in &mut queue.jobs {
             if job.active() {
                 job.finish("interrupted", "插件进程已重启，请先检查原账号后手动重试");
-                if job.kind != "import" {
+                if !matches!(job.kind.as_str(), "import" | "workspace") {
                     queue
                         .auto_attempts
                         .insert(job.account_id.clone(), automation::BLOCKED);
@@ -528,12 +533,25 @@ impl Manager {
                     logout::finish(host, job, &current, &output).await;
                 } else if job.kind == "import" {
                     importing::finish(host, job, &current, &output).await;
+                } else if job.kind == "workspace" && output["event"] != "error" {
+                    if output["event"] == "workspace_choices" {
+                        job.workspace_choices = workspace_choices(&output);
+                    }
+                    if job.workspace_choices.is_empty() {
+                        job.finish("failed", "上游会话未提供可选工作区");
+                    } else {
+                        job.finish("success", "已检测工作区，请在操作栏选择");
+                        job.step = "workspace_detected".into();
+                    }
                 } else if output["event"] == "complete" {
-                    if job.force_workspace_id.is_some() {
-                        job.finish("review", "强制授权返回类型不匹配，未写回");
+                    if job.force_workspace_id.is_some()
+                        || job.selection_original_workspace_id.is_some()
+                    {
+                        job.finish("review", "指定工作区授权返回类型不匹配，未写回");
                         host::save(host, &queue, version).await?;
                         return Ok(());
                     }
+                    job.workspace_choices = workspace_choices(&output);
                     job.step = "saving".into();
                     let result=async {
                         let latest=detail(host,&job.account_id).await?;
@@ -556,6 +574,7 @@ impl Manager {
                     || output["event"] == "forced_free"
                     || output["event"] == "original_workspace"
                 {
+                    job.workspace_choices = workspace_choices(&output);
                     job.step = "saving".into();
                     let forced = output["event"] == "forced_workspace";
                     let forced_free = output["event"] == "forced_free";
@@ -564,6 +583,13 @@ impl Manager {
                         && (job.force_workspace_id.as_deref() != output["workspaceId"].as_str()
                             || job.force_workspace_id.is_none()))
                         || (!forced && job.force_workspace_id.is_some())
+                        || job
+                            .selection_original_workspace_id
+                            .as_ref()
+                            .is_some_and(|id| {
+                                job.force_workspace_id.is_none()
+                                    && (!original_workspace || output["workspaceId"] != id.as_str())
+                            })
                         || (forced_free && !job.free_fallback)
                     {
                         job.finish("review", "工作区与管理员确认不一致，未写回");
@@ -572,7 +598,10 @@ impl Manager {
                     }
                     match recovery::commit(host, &job.account_id, &current.snapshot, &output).await
                     {
-                        Ok(()) => {
+                        Ok(receipt_error) => {
+                            if let Some(reason) = receipt_error {
+                                job.log(&format!("{reason}，已读回核实本次授权凭据"));
+                            }
                             if original_workspace {
                                 job.finish(
                                     "success",
@@ -604,9 +633,13 @@ impl Manager {
                             protocol_error(output["code"].as_str().unwrap_or_default()),
                         ),
                     );
-                    if output["code"] == "workspace" && job.force_workspace_id.is_none() {
+                    job.workspace_choices = workspace_choices(&output);
+                    if output["code"] == "workspace"
+                        && job.kind != "workspace"
+                        && job.force_workspace_id.is_none()
+                        && job.selection_original_workspace_id.is_none()
+                    {
                         job.step = "workspace".into();
-                        job.workspace_choices = workspace_choices(&output);
                     }
                 }
             } else if now().saturating_sub(current.started) > JOB_TIMEOUT_MS {
@@ -652,10 +685,7 @@ impl Manager {
                     .auto_attempts
                     .insert(finished.account_id.clone(), automation::BLOCKED);
             }
-            if finished.kind != "import"
-                && finished.kind != "logout"
-                && finished.status == "success"
-            {
+            if matches!(finished.kind.as_str(), "" | "reauth") && finished.status == "success" {
                 queue
                     .auto_attempts
                     .insert(finished.account_id.clone(), now());
@@ -711,11 +741,21 @@ impl Manager {
                 let a=detail(host,&job.account_id).await?;
                 require_idle(&a)?;
                 if !notes_valid(&a){return Err(fault("备注须为与原账号邮箱一致的 邮箱----密码----2FA"))}
+                if job.selection_original_workspace_id.as_ref().is_some_and(|id| a["accountId"] != id.as_str())
+                    || job.force_workspace_id.as_ref().is_some_and(|id| a["accountId"] == id.as_str())
+                {
+                    return Err(fault("原账号工作区已变化，请重新选择"));
+                }
+                if (job.selection_original_workspace_id.is_some() || job.force_workspace_id.is_some())
+                    && a["userId"].as_str().is_none_or(str::is_empty)
+                {
+                    return Err(fault("原账号用户身份不完整，无法验证所选工作区"));
+                }
                 if job.automatic && (!queue.automation.enabled || !queue.automation.matches(&a)) { return Err(fault("账号已不符合自动授权条件，已跳过")) }
                 let proxy=proxy(host,&a).await?;
                 let start=admin(host,"POST","/api/admin/accounts/oauth/start",Some(json!({"provider":"openai","name":a["name"],"accountId":a["id"]}))).await?;
                 let flow=start["flowId"].as_str().ok_or_else(||fault("RS 授权流程无效"))?.to_owned();
-                let input=json!({"mode":"reauth","emailCodePolicy":queue.email_code_policy,"notes":a["notes"],"email":a["email"],"proxy":proxy,"authorizationUrl":start["authorizationUrl"],"accountId":a["accountId"],"userId":a["userId"],"forceWorkspaceId":job.force_workspace_id,"forceFree":job.free_fallback});
+                let input=json!({"mode":"reauth","emailCodePolicy":queue.email_code_policy,"notes":a["notes"],"email":a["email"],"proxy":proxy,"authorizationUrl":start["authorizationUrl"],"accountId":a["accountId"],"userId":a["userId"],"forceWorkspaceId":job.force_workspace_id,"forceFree":job.free_fallback,"detectWorkspaces":job.kind == "workspace","requireOriginalWorkspace":job.selection_original_workspace_id.is_some() && job.force_workspace_id.is_none()});
                 self.runtime.start(input,flow,json!({"settings":settings(&a),"credentialRevision":a["_credentialRevision"]}),job.request_id.clone()).await
             }.await;
             match result {
@@ -763,7 +803,9 @@ async fn handle(
             "api/email-settings" => email_change::settings(&call.host, None).await,
             "api/jobs" => {
                 let queue = host::load(&call.host).await?.0;
-                Ok(json!({"jobs":queue.jobs,"enabled":queue.enabled,"automation":queue.automation,"emailCodePolicy":queue.email_code_policy}))
+                Ok(
+                    json!({"jobs":queue.jobs,"enabled":queue.enabled,"automation":queue.automation,"emailCodePolicy":queue.email_code_policy}),
+                )
             }
             _ => Err(fault("路由不存在")),
         };
@@ -846,7 +888,9 @@ async fn handle(
             manager.worker.take();
             manager.imports.clear();
         }
-        return Ok(json!({"enabled":queue.enabled,"automation":queue.automation,"emailCodePolicy":queue.email_code_policy}));
+        return Ok(
+            json!({"enabled":queue.enabled,"automation":queue.automation,"emailCodePolicy":queue.email_code_policy}),
+        );
     }
     let (mut queue, version) = host::load(&call.host).await?;
     match call.request.path.as_str() {
@@ -883,9 +927,13 @@ async fn handle(
             return importing::submit_batch(manager, &call.host, &call.payload, queue, version)
                 .await;
         }
-        "api/submit" | "api/logout" => {
+        "api/submit" | "api/logout" | "api/workspace-detect" => {
             let logging_out = call.request.path == "api/logout";
-            let kind = if logging_out { "logout" } else { "reauth" };
+            let kind = match call.request.path.as_str() {
+                "api/logout" => "logout",
+                "api/workspace-detect" => "workspace",
+                _ => "reauth",
+            };
             let request: Submit = if logging_out {
                 let request: LogoutSubmit =
                     serde_json::from_slice(&call.payload).map_err(|_| fault("退出请求格式无效"))?;
@@ -902,6 +950,7 @@ async fn handle(
             if uuid::Uuid::parse_str(&request.request_id).is_err()
                 || request.account_ids.is_empty()
                 || request.account_ids.len() > 100
+                || (kind == "workspace" && request.account_ids.len() != 1)
                 || request
                     .account_ids
                     .iter()
@@ -953,32 +1002,11 @@ async fn handle(
             if active + request.account_ids.len() > 100 {
                 return Err(fault("队列最多保留 100 个待处理账号"));
             }
-            let mut completed = queue.jobs.iter().filter(|job| !job.active()).count();
-            queue.jobs.retain(|job| {
-                if !job.active() && completed > 100 {
-                    completed -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
+            trim_jobs(&mut queue);
             for id in request.account_ids {
-                queue.jobs.push(Job {
-                    request_id: format!("{}:{id}", request.request_id),
-                    account_id: id,
-                    status: "queued".into(),
-                    step: "queued".into(),
-                    message: String::new(),
-                    started_at: None,
-                    finished_at: None,
-                    workspace_choices: vec![],
-                    force_workspace_id: None,
-                    free_fallback: false,
-                    kind: kind.into(),
-                    automatic: false,
-                    logs: vec![diagnostics::lifecycle("任务已排队")],
-                    label: String::new(),
-                });
+                let mut job = Job::queued(format!("{}:{id}", request.request_id), id, false);
+                job.kind = kind.into();
+                queue.jobs.push(job);
             }
         }
         "api/force-submit" => {
@@ -986,24 +1014,35 @@ async fn handle(
                 return Err(fault("插件已关闭，请先打开插件开关"));
             }
             let request: ForceSubmit =
-                serde_json::from_slice(&call.payload).map_err(|_| fault("强制授权参数无效"))?;
-            if request.confirmation != "replace_workspace_and_disable"
+                serde_json::from_slice(&call.payload).map_err(|_| fault("工作区选择参数无效"))?;
+            let original_workspace = request.confirmation == "reauth_original_workspace";
+            if (!original_workspace && request.confirmation != "replace_workspace_and_disable")
                 || uuid::Uuid::parse_str(&request.request_id).is_err()
             {
-                return Err(fault("必须由管理员确认工作区替换并停止调度"));
+                return Err(fault("请确认所选工作区及其调度设置"));
             }
             let source = queue
                 .jobs
                 .iter()
                 .find(|j| j.request_id == request.source_request_id)
                 .cloned()
-                .ok_or_else(|| fault("原失败任务已失效，请重新检测"))?;
+                .ok_or_else(|| fault("工作区来源任务已失效，请重新检测"))?;
             let key = format!("{}:{}", request.request_id, source.account_id);
-            if queue.jobs.iter().any(|j| j.request_id == key) {
+            if let Some(job) = queue.jobs.iter().find(|j| j.request_id == key) {
+                let selection_matches = if original_workspace {
+                    job.force_workspace_id.is_none()
+                        && job.selection_original_workspace_id.as_deref()
+                            == Some(request.workspace_id.as_str())
+                } else {
+                    job.force_workspace_id.as_deref() == Some(request.workspace_id.as_str())
+                };
+                if !selection_matches {
+                    return Err(fault("任务标识已被其他操作使用"));
+                }
                 return Ok(json!({"jobs":queue.jobs}));
             }
-            if source.status != "failed"
-                || source.step != "workspace"
+            if source.active()
+                || !matches!(source.kind.as_str(), "" | "reauth" | "workspace")
                 || !source
                     .workspace_choices
                     .iter()
@@ -1020,36 +1059,25 @@ async fn handle(
             }
             let account = detail(&call.host, &source.account_id).await?;
             require_idle(&account)?;
-            if account["accountId"] == request.workspace_id
+            let current_workspace_id = account["accountId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| fault("原账号缺少工作区 ID，无法验证所选工作区"))?;
+            if original_workspace != (current_workspace_id == request.workspace_id)
                 || account["userId"].as_str().is_none_or(str::is_empty)
             {
-                return Err(fault("原账号身份不完整或无需强制替换"));
+                return Err(fault("原账号工作区已变化或用户身份不完整，请重新检测"));
             }
-            let mut completed = queue.jobs.iter().filter(|job| !job.active()).count();
-            queue.jobs.retain(|job| {
-                if !job.active() && completed > 100 {
-                    completed -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            queue.jobs.push(Job {
-                request_id: key,
-                account_id: source.account_id,
-                status: "queued".into(),
-                step: "queued".into(),
-                message: "管理员已确认替换工作区并停止调度".into(),
-                started_at: None,
-                finished_at: None,
-                workspace_choices: vec![],
-                force_workspace_id: Some(request.workspace_id),
-                free_fallback: false,
-                kind: "reauth".into(),
-                automatic: false,
-                logs: vec![diagnostics::lifecycle("任务已排队")],
-                label: String::new(),
-            });
+            trim_jobs(&mut queue);
+            let mut job = Job::queued(key, source.account_id, false);
+            job.selection_original_workspace_id = Some(current_workspace_id.into());
+            if original_workspace {
+                job.message = "已选择重新授权原工作区".into();
+            } else {
+                job.force_workspace_id = Some(request.workspace_id);
+                job.message = "管理员已确认替换工作区并停止调度".into();
+            }
+            queue.jobs.push(job);
         }
         "api/free-fallback" => {
             if !queue.enabled {
@@ -1100,6 +1128,7 @@ async fn handle(
                 finished_at: None,
                 workspace_choices: vec![],
                 force_workspace_id: None,
+                selection_original_workspace_id: None,
                 free_fallback: true,
                 kind: "reauth".into(),
                 automatic: false,

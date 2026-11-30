@@ -24,7 +24,7 @@ class CodexLoginTests(unittest.TestCase):
     def execute(self, *, plan="team", mode="import", target="", state="fixture",
                 mfa_status=200, password_status=200, session_email=EMAIL,
                 workspaces=None, landing="/log-in-or-create-account", cookie=True, bounce=False, verify_original=False, token_workspace=None,
-                email_status=None, repeat_email=False, email_policy="wait"):
+                email_status=None, repeat_email=False, email_policy="wait", detect=False, require_original=False):
         calls, messages, sessions = [], [], []
         choices = workspaces if workspaces is not None else [
             {"id": "team-workspace", "name": "Example Team", "kind": "organization"},
@@ -129,6 +129,7 @@ class CodexLoginTests(unittest.TestCase):
                 return types.SimpleNamespace(status_code=status, url=url, headers=headers, text=json.dumps(body), json=lambda: body)
 
         data = {"emailCodePolicy": email_policy, "mode": mode, "email": EMAIL, "notes": f"{EMAIL}----fixture-password----{SECRET}", "authorizationUrl": desktop_url(), "accountId": target, "proxy": ""}
+        data.update(detectWorkspaces=detect, requireOriginalWorkspace=require_original)
         if verify_original:
             data["userId"] = "original-user"
         with patch.object(chatgpt_client, "create_http_session", side_effect=lambda **kw: Session()), \
@@ -162,8 +163,23 @@ class CodexLoginTests(unittest.TestCase):
     def test_team_reauth_selects_original_workspace_instead_of_first(self):
         messages, calls = self.execute(mode="reauth", target="personal-workspace", verify_original=True)
         self.assertEqual(messages[-1]["event"], "original_workspace")
+        self.assertEqual([w["id"] for w in messages[-1]["workspaces"]], ["team-workspace", "personal-workspace"])
         selected = [kw["json"] for _, _, u, kw in calls if u.endswith("/workspace/select")]
         self.assertEqual(selected, [{"workspace_id": "personal-workspace"}])
+
+    def test_detect_returns_both_workspaces_without_selecting_or_exchanging(self):
+        messages, calls = self.execute(mode="reauth", target="team-workspace", detect=True)
+        self.assertEqual(messages[-1], {"event": "workspace_choices", "workspaces": [
+            {"id": "team-workspace", "name": "Example Team"}, {"id": "personal-workspace"},
+        ]})
+        self.assertTrue(any(u.endswith("/mfa/verify") for _, _, u, _ in calls))
+        self.assertFalse(any(u.endswith(("/workspace/select", "/oauth/token")) for _, _, u, _ in calls))
+
+    def test_explicit_original_choice_cannot_fall_back_to_personal_free(self):
+        messages, calls = self.execute(mode="reauth", target="missing-workspace", verify_original=True, require_original=True)
+        self.assertEqual(messages[-1]["code"], "workspace")
+        self.assertIn({"id": "personal-workspace"}, messages[-1]["workspaces"])
+        self.assertFalse(any(u.endswith(("/workspace/select", "/oauth/token")) for _, _, u, _ in calls))
 
     def test_missing_original_workspace_keeps_choices_and_stops_without_selection(self):
         messages, calls = self.execute(mode="reauth", target="missing-workspace", workspaces=[

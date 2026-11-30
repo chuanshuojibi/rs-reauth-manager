@@ -21,8 +21,27 @@ export function useReauthManager() {
   const logoutReady = (a: Account) => !isActive(jobOf(a))
   const showForce = ref(false), forceTarget = ref<Account>(), forceSource = ref<Job>(), forceWorkspace = ref(''), forceConfirmed = ref(false)
   const showFreeFallback = ref(false), freeTarget = ref<Account>(), freeSource = ref<Job>(), freeConfirmed = ref(false)
-  const canForce = (a: Account) => { const j = jobOf(a); return ready(a) && j?.status === 'failed' && !!j.workspaceChoices?.length && (j.step === 'workspace' || j.message === '无法匹配原账号工作区，已停止写回') }
-  function openForce(a: Account) { forceTarget.value = a; forceSource.value = jobOf(a); forceWorkspace.value = ''; forceConfirmed.value = false; showForce.value = true }
+  const selectsOriginalWorkspace = computed(() => !!forceWorkspace.value && forceWorkspace.value === forceTarget.value?.workspaceId)
+  const canForce = (a: Account) => {
+    const job = jobOf(a)
+    return ready(a) && !!job?.workspaceChoices?.length && ['', 'reauth', 'workspace'].includes(job.kind || '')
+  }
+  function openForce(a: Account) {
+    if (!canForce(a)) return
+    error.value = ''; forceTarget.value = a; forceSource.value = jobOf(a); forceWorkspace.value = ''; forceConfirmed.value = false; showForce.value = true
+  }
+  watch(forceWorkspace, () => { forceConfirmed.value = false }, { flush: 'sync' })
+  async function detectWorkspaces(account: Account) {
+    if (!enabled.value || busy.value || !ready(account)) return
+    busy.value = true; error.value = ''
+    try {
+      receiveJobs((await api.detectWorkspaces(account.id, requestId())).jobs)
+      showForce.value = false
+      if (['success', 'failed'].includes(filter.value)) filter.value = 'all'
+      await api.tick()
+    } catch (e) { error.value = (e as Error).message; try { await refreshJobs() } catch { /* Preserve request error */ } }
+    finally { busy.value = false }
+  }
   const canFreeFallback = (a: Account) => { const j = jobOf(a); return ready(a) && j?.status === 'failed' && j.step === 'workspace' && !j.workspaceChoices?.length }
   function openFreeFallback(a: Account) { freeTarget.value = a; freeSource.value = jobOf(a); freeConfirmed.value = false; showFreeFallback.value = true }
   async function submitFreeFallback() {
@@ -41,12 +60,12 @@ export function useReauthManager() {
   }
   async function submitForce() {
     const source = forceSource.value
-    if (!source || !forceWorkspace.value || !forceConfirmed.value || busy.value) return
+    if (!source || !forceWorkspace.value || (!selectsOriginalWorkspace.value && !forceConfirmed.value) || busy.value) return
     if (!enabled.value) { error.value = '插件已关闭，请先打开插件开关'; return }
     busy.value = true; error.value = ''
     try {
       const request = requestId()
-      const result = await api.forceSubmit(source.requestId, forceWorkspace.value, request)
+      const result = await api.forceSubmit(source.requestId, forceWorkspace.value, request, selectsOriginalWorkspace.value)
       batchId.value = request; batchJobs.value = []; receiveJobs(result.jobs); showForce.value = false
       if (['success', 'failed'].includes(filter.value)) filter.value = 'all'
       await api.tick()
@@ -162,7 +181,7 @@ export function useReauthManager() {
   }
   onMounted(async () => { await load(); await poll() })
   onUnmounted(() => { destroyed = true; clearTimeout(timer) })
-  return { accounts, jobs, selected, loading, busy, error, enabled, loaded, pageIndeterminate, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageCandidates, pageSelected, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback }
+  return { accounts, jobs, selected, loading, busy, error, enabled, loaded, pageIndeterminate, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageCandidates, pageSelected, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback }
 }
 
 export type ReauthManager = ReturnType<typeof useReauthManager>
