@@ -1,6 +1,16 @@
 name: Auto Update & Release
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+      - 'backend/**'
+      - 'protocol/**'
+      - 'plugin.json'
+      - 'scripts/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/auto-update.yml'
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
@@ -52,7 +62,7 @@ jobs:
           restore-keys: auto-update-linux-
       - name: Check upstream codex-proxy-rs and adapt manifests
         id: adapt
-        run: python3 scripts/auto_update.py ${{ inputs.force && '--force' || '' }} >> "$GITHUB_OUTPUT"
+        run: python3 scripts/auto_update.py ${{ (github.event_name == 'push' || inputs.force) && '--force' || '' }} >> "$GITHUB_OUTPUT"
       - name: Nothing to do
         if: steps.adapt.outputs.changed != 'true'
         run: echo "Upstream codex-proxy-rs ${{ steps.adapt.outputs.upstream_version }} is within the declared host range; skipping."
