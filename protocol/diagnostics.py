@@ -50,6 +50,9 @@ REASONS = {
     'state': ('state', 'state_mismatch'),
     'workspace': ('workspace', 'workspace_unmatched'),
     'fallback_identity': ('fallback_identity', 'identity_unconfirmed'),
+    'account_deactivated': ('account', 'account_deactivated'),
+    'account_deleted': ('account', 'account_deactivated'),
+    'user_deactivated': ('account', 'account_deactivated'),
 }
 
 
@@ -146,4 +149,8 @@ def describe_failure(result=None, *, attempt=None, exception=None):
         status = int(reason.rsplit('_', 1)[1])
         if status == 429:
             code, detail = 'limited', 'rate_limited'
-    return {'code': code, 'diagnostic': {'stage': stage, 'reason': detail, 'httpStatus': status}}
+    diagnostic = {'stage': stage, 'reason': detail, 'httpStatus': status}
+    # 未识别的上游错误码只透传严格枚举形态的短 token，便于定位，不透传正文
+    if detail in {'upstream_unknown', 'http_rejected', 'mfa_verification_failed', 'mfa_issue_failed', 'email_verification_failed'} and re.fullmatch(r'[a-z][a-z0-9_.-]{2,47}', reason):
+        diagnostic['upstreamCode'] = reason
+    return {'code': code, 'diagnostic': diagnostic}
