@@ -1,0 +1,91 @@
+name: Auto Update & Release
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force a new release even if upstream is within the declared host range'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-update-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update-and-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_BUILD_JOBS: '2'
+      RAYON_NUM_THREADS: '2'
+      UV_THREADPOOL_SIZE: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '9.12.2'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-zigbuild
+            backend/target
+            .cache/runtime
+            .cache/cpr-target
+          key: auto-update-linux-${{ hashFiles('backend/Cargo.lock', 'rust-toolchain.toml', 'protocol/requirements-linux.txt', 'scripts/prepare_runtime.py') }}
+          restore-keys: auto-update-linux-
+      - name: Check upstream codex-proxy-rs and adapt manifests
+        id: adapt
+        run: python3 scripts/auto_update.py ${{ inputs.force && '--force' || '' }} >> "$GITHUB_OUTPUT"
+      - name: Nothing to do
+        if: steps.adapt.outputs.changed != 'true'
+        run: echo "Upstream codex-proxy-rs ${{ steps.adapt.outputs.upstream_version }} is within the declared host range; skipping."
+      - name: Build and package
+        if: steps.adapt.outputs.changed == 'true'
+        env:
+          UPSTREAM_VERSION: ${{ steps.adapt.outputs.upstream_version }}
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-linux-gnu
+          cargo +1.99.1 update -p gateway-plugin-sdk --manifest-path backend/Cargo.toml
+          bash scripts/ci-release.sh
+      - name: Commit, tag and publish release
+        if: steps.adapt.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json backend/Cargo.toml backend/Cargo.lock frontend/package.json
+          git commit -m "chore: adapt to codex-proxy-rs ${{ steps.adapt.outputs.upstream_version }} (v${{ steps.adapt.outputs.new_version }})"
+          git tag "v${{ steps.adapt.outputs.new_version }}"
+          git push origin HEAD --tags
+          {
+            echo "Adapted to codex-proxy-rs ${{ steps.adapt.outputs.upstream_version }}."
+            echo
+            cat .cache/release-notes.md 2>/dev/null || true
+          } > .cache/final-notes.md
+          gh release create "v${{ steps.adapt.outputs.new_version }}" dist/*.tar.gz dist/*.tar.gz.sha256 \
+            --verify-tag --title "账号重新授权 v${{ steps.adapt.outputs.new_version }} · CPR ${{ steps.adapt.outputs.upstream_version }}" \
+            --notes-file .cache/final-notes.md --latest
+      - uses: actions/upload-artifact@v4
+        if: steps.adapt.outputs.changed == 'true'
+        with:
+          name: reauth-manager-linux-x86_64
+          path: |
+            dist/*
+            verification/artifact.json
+          if-no-files-found: error
