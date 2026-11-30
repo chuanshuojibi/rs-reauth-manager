@@ -176,7 +176,8 @@ class VendorContractTests(unittest.TestCase):
 
     def test_real_mfa_issue_failure_retains_stage_and_status_without_raw_body(self):
         messages = self.mfa_failure(403)
-        self.assertEqual(messages[-1]['diagnostic'], {'stage':'mfa_issue', 'reason':'mfa_issue_failed', 'httpStatus':403})
+        # 只透传严格枚举形态的上游错误码，正文与消息内容仍不得进入诊断
+        self.assertEqual(messages[-1]['diagnostic'], {'stage':'mfa_issue', 'reason':'mfa_issue_failed', 'httpStatus':403, 'upstreamCode':'unknown-upstream-code'})
         self.assertNotIn('fixture-password', json.dumps(messages))
         self.assertNotIn('private-body', json.dumps(messages))
 
