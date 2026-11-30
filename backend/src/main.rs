@@ -463,6 +463,7 @@ fn protocol_error(code: &str) -> &'static str {
         "state" => "OAuth state 校验失败，已停止写回",
         "proxy" => "原账号代理连接失败",
         "limited" => "上游登录限流，请稍后手动重试",
+        "account" => "账号已被上游停用或删除，无法继续授权",
         _ => "协议登录未完成，协议未提供具体失败阶段，未自动重试",
     }
 }
