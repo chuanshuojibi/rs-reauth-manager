@@ -137,7 +137,7 @@ dependencies = [
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=cad1a9245e0442e01be334aaa808964dee105133#cad1a9245e0442e01be334aaa808964dee105133"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=95c35d0a6733593d1bc2fe735454d4b46776466d#95c35d0a6733593d1bc2fe735454d4b46776466d"
 dependencies = [
  "base64 0.23.1",
  "semver",
@@ -377,7 +377,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "reauth-manager"
-version = "0.14.26"
+version = "0.14.27"
 dependencies = [
  "base64 0.22.1",
  "flate2",
