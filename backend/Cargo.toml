@@ -1,13 +1,13 @@
 [package]
 name = "reauth-manager"
-version = "0.14.29"
+version = "0.14.30"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"
 publish = false
 
 [dependencies]
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "a3d14082b777eac3e34b27509dcf5839b2532361", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "11fe2359ebc75bc03c1ff7227e5ef9c3146d6a29", features = ["io"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 tokio = { version = "1.52.3", default-features = false, features = ["io-std", "io-util", "macros", "rt", "sync", "time", "process"] }
