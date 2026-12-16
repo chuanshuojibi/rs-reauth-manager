@@ -396,15 +396,27 @@ async fn proxy(host: &HostClient, a: &Value) -> Result<String, PluginFault> {
         None,
     )
     .await?;
+    proxy_from_export(&data, id)
+}
+
+// CPR 3.65 将标准账号列表展开到顶层，旧版保留 document 包装。
+fn exported_accounts(doc: &Value) -> Option<&[Value]> {
+    let accounts = match (doc.get("accounts"), doc.get("document")) {
+        (Some(accounts), None) => accounts,
+        (None, Some(document)) => document.get("accounts")?,
+        _ => return None,
+    };
+    accounts.as_array().map(Vec::as_slice)
+}
+
+fn proxy_from_export(data: &Value, id: &str) -> Result<String, PluginFault> {
     let docs = data["documents"]
         .as_array()
         .ok_or_else(|| fault("账号代理读取失败"))?;
     if docs.len() != 1 || docs[0]["provider"] != "openai" {
         return Err(fault("账号代理读取失败"));
     }
-    let accounts = docs[0]["document"]["accounts"]
-        .as_array()
-        .ok_or_else(|| fault("账号代理读取失败"))?;
+    let accounts = exported_accounts(&docs[0]).ok_or_else(|| fault("账号代理读取失败"))?;
     if accounts.len() != 1 || accounts[0]["id"] != id {
         return Err(fault("账号代理匹配失败"));
     }
@@ -1235,6 +1247,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_export_supports_flat_and_nested_accounts() {
+        let url = "socks5://fixture:pass@127.0.0.1:1080";
+        let accounts = json!([{"id":"a", "outboundProxyUrl":url}]);
+        for doc in [
+            json!({"provider":"openai", "accounts":accounts}),
+            json!({"provider":"openai", "document":{"accounts":accounts}}),
+        ] {
+            let data = json!({"documents":[doc]});
+            assert_eq!(proxy_from_export(&data, "a").unwrap(), url);
+            assert!(proxy_from_export(&data, "b").is_err());
+        }
+    }
+
+    #[test]
+    fn proxy_export_rejects_ambiguous_or_invalid_data() {
+        let a = json!({"id":"a", "outboundProxyUrl":"http://127.0.0.1:8080"});
+        for doc in [
+            json!({"provider":"other", "accounts":[a]}),
+            json!({"provider":"openai", "accounts":[a, a]}),
+            json!({"provider":"openai", "accounts":[a], "document":{"accounts":[a]}}),
+            json!({"provider":"openai", "document":{}}),
+            json!({"provider":"openai", "accounts":[{"id":"a"}]}),
+        ] {
+            assert!(proxy_from_export(&json!({"documents":[doc]}), "a").is_err());
+        }
+    }
 
     #[test]
     fn idle_check_distinguishes_active_requests_from_unknown_capacity() {

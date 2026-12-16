@@ -134,7 +134,7 @@ async function callback(meta, payload) {
       assert.equal(meta.params.method, 'GET'); assert.equal(url.searchParams.get('confirm'), 'export_sensitive_accounts')
       const id = url.searchParams.get('accountIds'); assert.ok(!id.includes(','))
       assert.ok(accounts.find(a => a.id === id).outboundProxyEndpoint, 'Direct accounts must not export proxy credentials')
-      dataReply = { documents: [{ provider: 'openai', document: { accounts: [{ id, outboundProxyUrl: 'http://fixture:pass@127.0.0.1:21001', refreshToken: 'old-secret-rt' }] } }] }
+      dataReply = { documents: [{ provider: 'openai', accounts: [{ id, outboundProxyUrl: 'http://fixture:pass@127.0.0.1:21001', refreshToken: 'old-secret-rt' }] }] }
     }
     else if (url.pathname === '/api/admin/accounts/oauth/start') {
       assert.equal(meta.params.method, 'POST'); starts.push(structuredClone(data)); status = 201

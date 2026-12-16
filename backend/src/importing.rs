@@ -214,7 +214,8 @@ pub(crate) async fn resolve_login_proxy(
             .as_array()
             .into_iter()
             .flatten()
-            .flat_map(|doc| doc["document"]["accounts"].as_array().into_iter().flatten())
+            .filter_map(crate::exported_accounts)
+            .flatten()
             .find(|a| a["id"] == id)
             .and_then(|a| a["outboundProxyUrl"].as_str())
             .ok_or_else(|| fault("代理认证无法读取，请填写完整登录代理地址"))?
