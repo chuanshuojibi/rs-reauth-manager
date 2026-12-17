@@ -210,16 +210,17 @@ pub(crate) async fn resolve_login_proxy(
             None,
         )
         .await?;
-        address = export["documents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(crate::exported_accounts)
-            .flatten()
-            .find(|a| a["id"] == id)
-            .and_then(|a| a["outboundProxyUrl"].as_str())
-            .ok_or_else(|| fault("代理认证无法读取，请填写完整登录代理地址"))?
-            .to_owned();
+        let detail = admin(
+            host,
+            "GET",
+            &query("/api/admin/accounts/detail", &[("accountId", id)]),
+            None,
+        )
+        .await?;
+        if detail["account"]["id"] != id {
+            return Err(fault("代理关联账号不匹配"));
+        }
+        address = crate::proxy_from_export(&export, &detail["account"])?;
     }
     let mut parsed = url::Url::parse(&address).map_err(|_| fault("登录代理地址无效"))?;
     if !["http", "https", "socks5", "socks5h"].contains(&parsed.scheme())

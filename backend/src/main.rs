@@ -396,7 +396,7 @@ async fn proxy(host: &HostClient, a: &Value) -> Result<String, PluginFault> {
         None,
     )
     .await?;
-    proxy_from_export(&data, id)
+    proxy_from_export(&data, a)
 }
 
 // CPR 3.65 将标准账号列表展开到顶层，旧版保留 document 包装。
@@ -409,7 +409,31 @@ fn exported_accounts(doc: &Value) -> Option<&[Value]> {
     accounts.as_array().map(Vec::as_slice)
 }
 
-fn proxy_from_export(data: &Value, id: &str) -> Result<String, PluginFault> {
+// CPR FileAccount omits the local id. accountId is the upstream workspace.
+fn export_matches(row: &Value, expected: &Value) -> bool {
+    let Some(id) = expected["id"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(local) = row.get("id") {
+        return local == id;
+    }
+    let mut matched = false;
+    for key in ["accountId", "userId", "email"] {
+        if expected[key].is_null() && row[key].is_null() {
+            continue;
+        }
+        let (Some(a), Some(b)) = (expected[key].as_str(), row[key].as_str()) else {
+            return false;
+        };
+        if !(a == b || (key == "email" && a.eq_ignore_ascii_case(b))) {
+            return false;
+        }
+        matched |= !a.trim().is_empty();
+    }
+    matched
+}
+
+fn proxy_from_export(data: &Value, expected: &Value) -> Result<String, PluginFault> {
     let docs = data["documents"]
         .as_array()
         .ok_or_else(|| fault("账号代理读取失败"))?;
@@ -417,7 +441,7 @@ fn proxy_from_export(data: &Value, id: &str) -> Result<String, PluginFault> {
         return Err(fault("账号代理读取失败"));
     }
     let accounts = exported_accounts(&docs[0]).ok_or_else(|| fault("账号代理读取失败"))?;
-    if accounts.len() != 1 || accounts[0]["id"] != id {
+    if accounts.len() != 1 || !export_matches(&accounts[0], expected) {
         return Err(fault("账号代理匹配失败"));
     }
     let text = accounts[0]["outboundProxyUrl"]
@@ -427,6 +451,14 @@ fn proxy_from_export(data: &Value, id: &str) -> Result<String, PluginFault> {
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none()
     {
         return Err(fault("原账号代理协议不受支持"));
+    }
+    let mut endpoint = url;
+    let mismatch = || fault("导出代理与账号绑定地址不一致");
+    endpoint.set_username("").map_err(|_| mismatch())?;
+    endpoint.set_password(None).map_err(|_| mismatch())?;
+    let bound = proxies::endpoint(expected)?.ok_or_else(mismatch)?;
+    if endpoint != url::Url::parse(bound).map_err(|_| mismatch())? {
+        return Err(mismatch());
     }
     Ok(text.into())
 }
@@ -1249,6 +1281,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_export_without_local_id_checks_identity_and_endpoint() {
+        let expected = json!({"id":"acct_local","accountId":"workspace","userId":"u",
+            "email":"a@example.com","outboundProxyEndpoint":"socks5://localhost:1080"});
+        let url = "socks5://fixture:pass@localhost:1080";
+        let row = json!({"accountId":"workspace","userId":"u","email":"A@example.com",
+            "authenticationKind":"oauth","outboundProxyUrl":url});
+        let data = json!({"documents":[{"provider":"openai","accounts":[row]}]});
+        assert_eq!(proxy_from_export(&data, &expected).unwrap(), url);
+        for field in ["accountId", "userId", "email", "id", "outboundProxyUrl"] {
+            let mut bad = data.clone();
+            bad["documents"][0]["accounts"][0][field] = json!("socks5://other:1080");
+            assert!(proxy_from_export(&bad, &expected).is_err());
+        }
+        assert!(!export_matches(&json!({}), &json!({"id":"acct_local"})));
+    }
+
+    #[test]
     fn proxy_export_supports_flat_and_nested_accounts() {
         let url = "socks5://fixture:pass@127.0.0.1:1080";
         let accounts = json!([{"id":"a", "outboundProxyUrl":url}]);
@@ -1257,8 +1306,8 @@ mod tests {
             json!({"provider":"openai", "document":{"accounts":accounts}}),
         ] {
             let data = json!({"documents":[doc]});
-            assert_eq!(proxy_from_export(&data, "a").unwrap(), url);
-            assert!(proxy_from_export(&data, "b").is_err());
+            assert_eq!(proxy_from_export(&data, &json!({"id":"a","outboundProxyEndpoint":"socks5://127.0.0.1:1080"})).unwrap(), url);
+            assert!(proxy_from_export(&data, &json!({"id":"b","outboundProxyEndpoint":"socks5://127.0.0.1:1080"})).is_err());
         }
     }
 
@@ -1272,7 +1321,7 @@ mod tests {
             json!({"provider":"openai", "document":{}}),
             json!({"provider":"openai", "accounts":[{"id":"a"}]}),
         ] {
-            assert!(proxy_from_export(&json!({"documents":[doc]}), "a").is_err());
+            assert!(proxy_from_export(&json!({"documents":[doc]}), &json!({"id":"a","outboundProxyEndpoint":"http://127.0.0.1:8080"})).is_err());
         }
     }
 
