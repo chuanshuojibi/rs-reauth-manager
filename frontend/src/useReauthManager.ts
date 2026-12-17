@@ -6,6 +6,7 @@ import type { Account, Job } from './types'
 
 export function useReauthManager() {
   const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), selected = ref<string[]>([])
+  const blockedAccountIds = ref(new Set<string>())
   const loading = ref(false), busy = ref(false), error = ref(''), search = ref(''), plan = ref('all'), filter = ref('all'), page = ref(1), pageSize = ref(20)
   const enabled = ref(false), loaded = ref(false)
   const group = ref('all')
@@ -116,6 +117,7 @@ export function useReauthManager() {
   }
   async function refreshJobs() {
     const latest = await api.jobs()
+    blockedAccountIds.value = new Set(latest.blockedAccountIds)
     if (latest.enabled !== undefined) enabled.value = latest.enabled
     return receiveJobs(latest.jobs)
   }
@@ -181,7 +183,7 @@ export function useReauthManager() {
   }
   onMounted(async () => { await load(); await poll() })
   onUnmounted(() => { destroyed = true; clearTimeout(timer) })
-  return { accounts, jobs, selected, loading, busy, error, enabled, loaded, pageIndeterminate, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageCandidates, pageSelected, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback }
+  return { accounts, jobs, blockedAccountIds, selected, loading, busy, error, enabled, loaded, pageIndeterminate, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageCandidates, pageSelected, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback }
 }
 
 export type ReauthManager = ReturnType<typeof useReauthManager>

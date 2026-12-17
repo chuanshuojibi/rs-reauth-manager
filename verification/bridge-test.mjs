@@ -48,23 +48,45 @@ try {
   assert.deepEqual(await api.accounts(), { accounts: [] }); assert.deepEqual(calls.at(-1), { method: 'GET', path: 'api/accounts' }); check('Public bridge GET has no JSON declaration or body, MIME normalization matches workbench')
   handler = () => json({ jobs: [] })
   handler = () => json({ enabled: false })
-  assert.deepEqual(await api.setConfig(false), { enabled: false, emailCodePolicy: 'wait' })
+  const defaults = { enableAfterReauth: false, enableAfterLogoutReauth: false, enableAfterReviewReauth: false, enableAfterFreeFallback: false, enableAfterWorkspaceChange: false }
+  assert.deepEqual(await api.setConfig(false), { enabled: false, emailCodePolicy: 'wait', ...defaults })
   assert.equal(calls.at(-1).path, 'api/config'); assert.deepEqual(JSON.parse(calls.at(-1).body), { enabled: false })
   handler = () => json({ enabled: 'false' })
   await assert.rejects(api.setConfig(false), /开关状态无效/)
   handler = () => json({ enabled: true, emailCodePolicy: 'stop' })
-  assert.equal((await api.setConfig(true, undefined, 'stop')).emailCodePolicy, 'stop')
+  assert.equal((await api.setConfig(true, undefined, { emailCodePolicy: 'stop' })).emailCodePolicy, 'stop')
   assert.deepEqual(JSON.parse(calls.at(-1).body), { enabled: true, emailCodePolicy: 'stop' })
   handler = () => json({ enabled: true, emailCodePolicy: 'invalid' })
   await assert.rejects(api.setConfig(true), /验证码处理配置无效/)
 
   handler = () => json({ jobs: [], enabled: false, emailCodePolicy: 'wait' })
-  assert.deepEqual(await api.jobs(), { jobs: [], enabled: false, emailCodePolicy: 'wait' })
+  assert.deepEqual(await api.jobs(), { jobs: [], blockedAccountIds: [], enabled: false, emailCodePolicy: 'wait', ...defaults })
   check('Plugin switch saves through the management bridge and validates persisted state')
+  for (const key of Object.keys(defaults)) {
+    for (const enabled of [true, false]) {
+      handler = () => json({ enabled: true, [key]: enabled })
+      assert.equal((await api.setConfig(true, undefined, { [key]: enabled }))[key], enabled)
+      assert.deepEqual(JSON.parse(calls.at(-1).body), { enabled: true, [key]: enabled })
+      handler = () => json({ jobs: [], [key]: enabled })
+      assert.equal((await api.jobs())[key], enabled)
+    }
+    handler = () => json({ enabled: true, jobs: [], [key]: 'false' })
+    await assert.rejects(api.setConfig(true), /重新授权后启用账号配置无效/)
+    await assert.rejects(api.jobs(), /重新授权后启用账号配置无效/)
+  }
+  check('Reauth scheduling is persisted separately from automation, preserves a false update and rejects invalid response values')
   handler = () => json({ jobs: [] })
   await api.importBatch('batch-request', [])
   assert.equal(calls.at(-1).path, 'api/import-batch'); assert.deepEqual(JSON.parse(calls.at(-1).body), { requestId: 'batch-request', accounts: [] })
   check('Batch import bridge uses the dedicated route and preserves the batch request identity')
+  handler = () => json({ ok: true })
+  for (const [action, value] of [['send', '+12025550123'], ['verify', '054321']]) {
+    await api.importPhone('import-job', action, value)
+    assert.equal(calls.at(-1).path, 'api/import-phone')
+    assert.equal(calls.at(-1).method, 'POST')
+    assert.deepEqual(JSON.parse(calls.at(-1).body), { requestId: 'import-job', action, value })
+  }
+  check('Import SMS requests keep the phone number and code in separate POST bodies')
   const emailRecord = { requestId: 'email-job', email: 'old@example.com', newEmail: 'new@example.com', status: 'running', step: 'email_code', message: '输入验证码', createdAt: 1, hasCredentials: false }
   handler = () => json({ records: [emailRecord] })
   assert.deepEqual((await api.emailChanges()).records, [emailRecord])

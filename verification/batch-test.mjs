@@ -20,7 +20,7 @@ const reply = body => ({ status: 200, contentType: 'application/json', body: new
 globalThis.window = { codexProxyPlugin: { version: 2, theme: 'light', request: async input => {
   calls.push(clone(input))
   if (input.path === 'api/accounts') return reply({ accounts })
-  if (input.path === 'api/jobs') return reply({ jobs, enabled })
+  if (input.path === 'api/jobs') return reply({ jobs, enabled, blockedAccountIds: ['paused'] })
   const body = input.body ? JSON.parse(input.body) : {}
   if (input.path === 'api/config') {
     if (failConfig) throw new Error('fixture config failed')
@@ -99,6 +99,9 @@ try {
     mounted.mount(node()); await flush(); return state
   }
   let state = await mount()
+  assert.ok(state.blockedAccountIds.value.has('paused'))
+  assert.equal(state.blockedAccountIds.value.has('error'), false)
+  check('Persistent automation blocks remain visible even after job history is trimmed')
   assert.equal(state.success.value, 0); assert.equal(state.failed.value, 0); assert.equal(state.jobs.value.length, 3)
   check('Entering the page clears batch counters without clearing retained history')
   assert.equal(state.eligibleCount.value, 3)

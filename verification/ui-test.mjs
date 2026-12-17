@@ -5,6 +5,12 @@ import { createTheme, createThemeVars } from '../frontend/node_modules/@codex-pr
 import { mkdir, readFile } from 'node:fs/promises'
 import { resolve, extname } from 'node:path'
 const root = fileURLToPath(new URL('..', import.meta.url))
+const pastedSecret = 'GEZDGNBVGY3TQOJQ'
+const paste = (scope, label, value) => scope.getByLabel(label, { exact: true }).evaluate((element, text) => {
+  const clipboardData = new DataTransfer()
+  clipboardData.setData('text/plain', text)
+  element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+}, value)
 // Production assets under an HTTP sandbox iframe, with an in-memory mock host only
 await mkdir(resolve(root, '.cache/reauth-ui'), { recursive: true })
 const browser = await chromium.launch({ headless: true, ...(process.env.RS_REAUTH_CHROMIUM ? { executablePath: process.env.RS_REAUTH_CHROMIUM } : {}), args: ['--no-sandbox'] })
@@ -16,10 +22,11 @@ try {
     await page.addInitScript(tokens => {
       document.addEventListener('DOMContentLoaded', () => { for (const [key, value] of Object.entries(tokens)) document.documentElement.style.setProperty(key, value) })
       let enabled = true, jobs = []
+      const scheduling = { enableAfterReauth: false, enableAfterLogoutReauth: false, enableAfterReviewReauth: false, enableAfterFreeFallback: false, enableAfterWorkspaceChange: false }
       const emailRecords = [], emailSecrets = new Map()
       window.__emailRecords = emailRecords
       let emailSuffix = ''
-      let automation = { enabled: false, intervalMinutes: 15, cooldownHours: 24, allGroups: true, groupIds: [], includeUngrouped: true, statuses: ['error'], allPlans: true, plans: [], enabledOnly: true }
+      let automation = { enabled: false, intervalMinutes: 15, cooldownMinutes: 1440, retryCount: 0, allGroups: true, groupIds: [], includeUngrouped: true, statuses: ['error'], allPlans: true, plans: [], enabledOnly: true }
       const account = { id: 'fixture', name: 'fixture', email: 'fixture@example.com', enabled: true, planType: 'free', status: 'error', accessTokenExpiresAt: null, proxy: null, notesValid: true, groups: [{ id: 'g1', name: '测试组' }, { id: 'g2', name: '共享组' }] }
       const accounts = [account, { ...account, id: 'second', email: 'second@example.com', status: 'quota_paused', groups: [{ id: 'g2', name: '共享组' }] }, { ...account, id: 'ungrouped', email: 'ungrouped@example.com', groups: [] }]
       window.__calls = []
@@ -28,7 +35,7 @@ try {
         const data = input.body ? JSON.parse(input.body) : {}
         let result
         if (input.path === 'api/accounts') result = { accounts }
-        else if (input.path === 'api/jobs') result = { jobs, enabled, automation }
+        else if (input.path === 'api/jobs') result = { jobs, enabled, automation, ...scheduling }
         else if (input.path === 'api/email-changes') result = { records: emailRecords }
         else if (input.path === 'api/email-settings') {
           if (input.method === 'POST') emailSuffix = data.emailSuffix
@@ -53,8 +60,9 @@ try {
           if (window.__failConfig) throw new Error('保存开关失败')
           enabled = data.enabled
           if (data.automation) automation = data.automation
+          for (const key of Object.keys(scheduling)) if (typeof data[key] === 'boolean') scheduling[key] = data[key]
           if (!enabled) for (const j of jobs) { j.status = 'cancelled'; j.finishedAt = 2 }
-          result = { enabled, automation }
+          result = { enabled, automation, ...scheduling }
         }
         else if (input.path === 'api/logout') {
           jobs.push(...data.accountIds.map(id => ({ requestId: `${data.requestId}:${id}`, accountId: id, kind: 'logout', status: 'queued', step: 'queued', message: '', startedAt: null, finishedAt: null }))); result = { jobs }
@@ -63,9 +71,22 @@ try {
           jobs = [{ requestId: `${data.requestId}:fixture`, accountId: 'fixture', status: 'queued', step: 'queued', message: '', startedAt: null, finishedAt: null }]
           result = { jobs }
         }
-        else if (input.path === 'api/options') result = { groups: [{ id: 'g1', name: '测试组' }], proxies: [{ id: 'p1', name: '测试代理', endpoint: 'http://127.0.0.1:21001', enabled: true, hasAuthentication: false }] }
+        else if (input.path === 'api/options') result = { groups: [{ id: 'g1', name: '测试组' }], proxies: [{ id: 'p1', name: '测试代理', endpoint: 'http://127.0.0.1:21001', enabled: true, hasAuthentication: true, accountCount: 0 }] }
         else if (input.path === 'api/import') {
-          jobs.push({ requestId: `${data.requestId}:import`, accountId: 'imported-account', kind: 'import', status: 'success', step: 'success', message: '账号已导入 CPR，参数校验通过', startedAt: 1, finishedAt: 2, logs: [{ at: 1, message: '授权确认 · 收到响应 · HTTP 200' }] }); result = { jobs }
+          jobs.push({ requestId: `${data.requestId}:import`, label: data.email, accountId: '', kind: 'import', status: 'running', step: 'import_phone', message: '', startedAt: 1, finishedAt: null }); result = { jobs }
+        }
+        else if (input.path === 'api/import-phone') {
+          const job = jobs.find(j => j.requestId === data.requestId)
+          if (data.action === 'send' && !data.attempt) {
+            job.smsError = 'HTTP 400 · phone_number_invalid · This phone number is invalid.'
+            job.phoneAttempt = 1
+          } else if (data.action === 'send') {
+            delete job.smsError
+            delete job.phoneAttempt
+            job.step = 'import_sms_code'
+          }
+          else Object.assign(job, { accountId: 'imported-account', status: 'success', step: 'success', message: '账号已导入 CPR，参数校验通过', finishedAt: 2, logs: [{ at: 1, message: '授权确认 · 收到响应 · HTTP 200' }] })
+          result = { ok: true }
         }
         else if (input.path === 'api/import-batch') {
           jobs.push(...data.accounts.map((a, i) => ({ requestId: `${data.requestId}:import:${i}`, label: a.email, accountId: `batch-account-${i}`, kind: 'import', status: 'success', step: 'success', message: '账号已导入 CPR，参数校验通过', startedAt: 1, finishedAt: 2 }))); result = { jobs }
@@ -90,6 +111,11 @@ try {
     await scope.getByText('插件已开启', { exact: true }).waitFor()
     await scope.getByText('直连（不使用代理）', { exact: true }).first().waitFor()
     await scope.getByText('额度暂停', { exact: true }).first().waitFor()
+    if (process.argv.includes('--import-only')) {
+      await verifyImport(page, scope, child, width, errors)
+      await page.close()
+      continue
+    }
     const directReauth = scope.getByRole('button', { name: '重新授权 fixture@example.com', exact: true })
     assert.equal(await directReauth.isEnabled(), true)
     await directReauth.click()
@@ -140,9 +166,14 @@ try {
     const logoutBody = await child.evaluate(() => JSON.parse(window.__calls.find(c => c.path === 'api/logout').body))
     assert.deepEqual(logoutBody.accountIds, ['fixture']); assert.equal(logoutBody.confirmation, 'logout_all_and_disable')
     assert.deepEqual(Object.keys(logoutBody).sort(), ['accountIds', 'confirmation', 'requestId'])
-    const logoutBounds = await logoutButton.boundingBox()
-    const reauthBounds = await scope.getByRole('button', { name: '重新授权 fixture@example.com', exact: true }).boundingBox()
-    assert.ok(Math.abs(logoutBounds.y + logoutBounds.height / 2 - reauthBounds.y - reauthBounds.height / 2) < 2, 'Account actions must share a row')
+    const actionCell = logoutButton.locator('xpath=ancestor::td')
+    const actions = actionCell.getByRole('button')
+    assert.equal(await actions.count(), 3)
+    const [cellBounds, ...actionBounds] = await Promise.all([actionCell.boundingBox(), ...(await actions.all()).map(action => action.boundingBox())])
+    for (const action of actionBounds) {
+      assert.ok(Math.abs(action.y + action.height / 2 - actionBounds[0].y - actionBounds[0].height / 2) < 2, 'Account actions must share a row')
+      assert.ok(action.x >= cellBounds.x - 1 && action.x + action.width <= cellBounds.x + cellBounds.width + 1, 'Account actions must fit within the cell')
+    }
     await scope.getByRole('button', { name: '查看日志', exact: true }).first().click()
     const logDialog = scope.getByRole('dialog', { name: '任务详细日志', exact: true })
     const logText = logDialog.getByLabel('任务详细日志', { exact: true })
@@ -161,71 +192,40 @@ try {
     await scope.getByRole('checkbox', { name: '全部订阅', exact: true }).locator('..').click()
     await scope.getByRole('checkbox', { name: 'Free', exact: true }).locator('..').click()
     await scope.getByRole('spinbutton', { name: '扫描间隔（分钟）', exact: true }).fill('30')
-    await scope.getByRole('button', { name: '保存配置', exact: true }).click()
-    await scope.getByText('配置已保存', { exact: true }).waitFor()
-    const savedConfig = await child.evaluate(() => JSON.parse(window.__calls.filter(c => c.path === 'api/config').at(-1).body).automation)
-    assert.deepEqual(savedConfig, { enabled: true, intervalMinutes: 30, cooldownHours: 24, allGroups: false, groupIds: ['g1'], includeUngrouped: false, statuses: ['error'], allPlans: false, plans: ['free'], enabledOnly: true })
+    await scope.getByLabel('同一账号冷却时间（分钟）', { exact: true }).fill('1')
+    await scope.getByLabel('网络重试次数', { exact: true }).fill('2')
+    const rules = {
+      enableAfterReauth: '普通停用账号', enableAfterLogoutReauth: '此前已退出登录',
+      enableAfterReviewReauth: '历史待核对账号', enableAfterFreeFallback: '退回 Free',
+      enableAfterWorkspaceChange: '强制更换工作区'
+    }
+    const ruleSwitch = key => scope.getByRole('switch', { name: rules[key], exact: true })
+    const saveConfig = scope.getByRole('button', { name: '保存配置', exact: true })
+    const saveRules = async selected => {
+      await saveConfig.click()
+      await scope.getByText('配置已保存', { exact: true }).waitFor()
+      const saved = await child.evaluate(() => JSON.parse(window.__calls.filter(c => c.path === 'api/config').at(-1).body))
+      for (const key of Object.keys(rules)) assert.equal(saved[key], selected.includes(key))
+      return saved
+    }
+    for (const key of Object.keys(rules)) assert.equal(await ruleSwitch(key).isChecked(), false)
+    await ruleSwitch('enableAfterLogoutReauth').press('Space')
+    const savedSettings = await saveRules(['enableAfterLogoutReauth'])
+    assert.ok(await child.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1))
+    const savedConfig = savedSettings.automation
+    assert.deepEqual(savedConfig, { enabled: true, intervalMinutes: 30, cooldownMinutes: 1, retryCount: 2, allGroups: false, groupIds: ['g1'], includeUngrouped: false, statuses: ['error'], allPlans: false, plans: ['free'], enabledOnly: true })
+    await child.evaluate(() => window.scrollTo(0, 0))
     await page.screenshot({ path: resolve(root, `.cache/reauth-ui/config-${width}.png`), fullPage: true })
-    await scope.getByRole('button', { name: '账号导入', exact: true }).click()
-    assert.equal(await scope.getByLabel('导入工作区 ID', { exact: true }).getAttribute('placeholder'), '留空默认使用返回列表中的首个工作区')
-    const pastedEmail = 'fixture+import@icloud.com', pastedPassword = 'fixture&password@@ value ', pastedSecret = 'GEZDGNBVGY3TQOJQ'
-    assert.equal(await scope.getByRole('spinbutton', { name: '导入账号权重', exact: true }).inputValue(), '5')
-    assert.equal(await scope.getByRole('switch', { name: '导入完成后启用调度', exact: true }).isChecked(), true)
-    assert.equal(await scope.getByRole('checkbox', { name: '将登录资料保存到 CPR 账号备注，供后续自动重新授权使用', exact: true }).isChecked(), true)
-    const paste = async (label, value) => scope.getByLabel(label, { exact: true }).evaluate((element, text) => {
-      const clipboardData = new DataTransfer(); clipboardData.setData('text/plain', text)
-      element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
-    }, value)
-    for (const label of ['粘贴登录资料', '导入账号邮箱']) {
-      for (const [prefix, suffix] of [['', ''], ['', ' '], [' \r\n', '\r\n\t\u00a0']]) {
-        await paste(label, `${prefix}${pastedEmail}----${pastedPassword}----${pastedSecret}${suffix}`)
-        assert.equal(await scope.getByLabel('导入账号邮箱', { exact: true }).inputValue(), pastedEmail)
-        assert.equal(await scope.getByLabel('导入账号密码', { exact: true }).inputValue(), pastedPassword)
-        assert.equal(await scope.getByLabel('导入账号 2FA 密钥', { exact: true }).inputValue(), pastedSecret)
-        assert.equal(await scope.getByText('登录资料已填入，请核对后导入', { exact: true }).isVisible(), true)
-      }
+    await scope.getByRole('button', { name: '账号重新授权', exact: true }).click()
+    await scope.getByRole('button', { name: '参数配置', exact: true }).click()
+    await ruleSwitch('enableAfterLogoutReauth').waitFor()
+    for (const key of Object.keys(rules)) {
+      assert.equal(await ruleSwitch(key).isChecked(), key === 'enableAfterLogoutReauth')
+      await ruleSwitch(key).press('Space')
     }
-    for (const invalid of [`${pastedEmail}----bad----not-base32!`, `${pastedEmail}----bad\npassword----${pastedSecret}`, `${pastedEmail}----bad----${pastedSecret}\r\nother@example.com----bad----${pastedSecret}`]) {
-      await paste('粘贴登录资料', invalid)
-      await scope.getByRole('alert').filter({ hasText: '粘贴格式无效' }).waitFor()
-      assert.equal(await scope.getByLabel('导入账号密码', { exact: true }).inputValue(), pastedPassword)
-    }
-    await paste('粘贴登录资料', `${pastedEmail}----${pastedPassword}----${pastedSecret}`)
-    await scope.getByRole('checkbox', { name: '测试组', exact: true }).locator('..').click()
-    await scope.getByRole('button', { name: '登录并导入 CPR', exact: true }).click()
-    await scope.getByText('导入任务已提交，可在下方查看进度', { exact: true }).waitFor()
-    assert.equal(await scope.getByLabel('导入账号密码', { exact: true }).inputValue(), '')
-    assert.equal(await scope.getByLabel('导入账号 2FA 密钥', { exact: true }).inputValue(), '')
-    const imported = await child.evaluate(() => JSON.parse(window.__calls.find(c => c.path === 'api/import').body))
-    assert.equal(imported.email, pastedEmail); assert.equal(imported.password, pastedPassword); assert.equal(imported.totpSecret, pastedSecret)
-    assert.equal(imported.settings.weight, 5); assert.equal(imported.settings.enabled, true); assert.equal(imported.workspaceId, '')
-    assert.deepEqual(imported.settings.groupIds, ['g1']); assert.equal(imported.saveLoginNotes, true); assert.equal(imported.transport, 'prefer_websocket')
-    await scope.getByText('详细日志（1）', { exact: true }).click()
-    const importLog = scope.getByLabel('任务详细日志', { exact: true })
-    await importLog.waitFor(); assert.match(await importLog.innerText(), /授权确认.*HTTP 200/)
-    assert.ok(!(await importLog.innerText()).includes(pastedPassword))
-    await scope.getByRole('checkbox', { name: '批量导入（一行一个账号）', exact: true }).locator('..').click()
-    const batchInput = scope.getByLabel('批量登录资料', { exact: true })
-    const firstLine = `batch-first@example.com---- batch password ----${pastedSecret}`
-    await batchInput.fill(`${firstLine}\ninvalid-row`)
-    await scope.getByRole('button', { name: '批量登录并导入 CPR', exact: true }).click()
-    await scope.getByRole('alert').filter({ hasText: '第 2 行格式无效' }).waitFor()
-    assert.equal(await child.evaluate(() => window.__calls.filter(c => c.path === 'api/import-batch').length), 0)
-    await batchInput.fill(`\r\n${firstLine}\r\n\r\nbatch-second@example.com----second-password----${pastedSecret}\n`)
-    await scope.getByRole('button', { name: '批量登录并导入 CPR', exact: true }).click()
-    await scope.getByText('2 个导入任务已排队，可在下方逐项查看进度', { exact: true }).waitFor()
-    assert.equal(await batchInput.inputValue(), '')
-    const batchPayload = await child.evaluate(() => JSON.parse(window.__calls.find(c => c.path === 'api/import-batch').body))
-    assert.equal(batchPayload.accounts.length, 2); assert.equal(batchPayload.accounts[0].password, ' batch password ')
-    assert.deepEqual(batchPayload.accounts.map(a => a.name), ['batch-first@example.com', 'batch-second@example.com'])
-    for (const a of batchPayload.accounts) { assert.equal(a.workspaceId, ''); assert.deepEqual(a.settings.groupIds, ['g1']); assert.equal('line' in a, false) }
-    await scope.getByText('batch-first@example.com', { exact: true }).waitFor()
-    await scope.getByText('batch-second@example.com', { exact: true }).waitFor()
-    assert.ok(!(await scope.getByRole('region', { name: '账号导入', exact: true }).innerText()).includes('batch password'))
-    const size = await child.evaluate(() => ({ width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }))
-    assert.ok(size.scroll <= size.width + 1, JSON.stringify(size)); assert.deepEqual(errors, [])
-    await page.screenshot({ path: resolve(root, `.cache/reauth-ui/import-${width}.png`), fullPage: true })
-    console.log(`PASS group filters, logout confirmation, config save and import payload/secret clearing at ${width}px`)
+    await saveRules(Object.keys(rules).filter(key => key !== 'enableAfterLogoutReauth'))
+    console.log(`PASS group filters, logout confirmation and reauth scheduling configuration at ${width}px`)
+    await verifyImport(page, scope, child, width, errors)
     await scope.getByRole('button', { name: '账户邮箱换绑', exact: true }).click()
     await scope.getByRole('button', { name: '登录并发送换绑验证码', exact: true }).waitFor({ state: 'visible' })
     await scope.getByLabel('换绑邮箱后缀', { exact: true }).fill(' @BB.COM ')
@@ -239,7 +239,7 @@ try {
     await scope.getByLabel('换绑原邮箱', { exact: true }).fill('abc+tag@icloud.com')
     await scope.getByText('已保存：bb.com', { exact: true }).waitFor()
     assert.equal(await scope.getByLabel('换绑新邮箱', { exact: true }).inputValue(), 'abc+tag@bb.com')
-    await paste('粘贴换绑登录资料', `old@example.com---- private password ----${pastedSecret}`)
+    await paste(scope, '粘贴换绑登录资料', `old@example.com---- private password ----${pastedSecret}`)
     assert.equal(await scope.getByLabel('换绑原邮箱', { exact: true }).inputValue(), 'old@example.com')
     assert.equal(await scope.getByLabel('换绑账号密码', { exact: true }).inputValue(), ' private password ')
     assert.equal(await scope.getByLabel('换绑新邮箱', { exact: true }).inputValue(), 'old@bb.com')
@@ -296,3 +296,163 @@ try {
     await page.close()
   }
 } catch (error) { for (const p of browser.contexts().flatMap(c => c.pages())) { await p.screenshot({ path: resolve(root, '.cache/reauth-ui/failure.png'), fullPage: true }).catch(() => {}); console.log(await p.frames().at(-1).locator('body').innerText().catch(() => 'no page')) } throw error } finally { await browser.close() }
+
+async function verifyImport(page, scope, child, width, errors) {
+  await scope.getByRole('button', { name: '账号导入', exact: true }).click()
+  const importer = scope.getByRole('region', { name: '账号导入', exact: true })
+  const singleMode = importer.getByRole('radio', { name: '单个导入' })
+  const batchMode = importer.getByRole('radio', { name: '批量导入' })
+  const submit = importer.getByRole('button', { name: '登录并导入 CPR', exact: true })
+  const email = importer.getByLabel('导入账号邮箱', { exact: true })
+  const modelList = importer.getByLabel('导入账号模型列表')
+  const modelSummary = importer.locator('summary').filter({ hasText: '模型权限' })
+  const savedNotes = importer.getByRole('checkbox', { name: '将登录资料保存到 CPR 账号备注，供后续自动重新授权使用' })
+  await submit.waitFor()
+  const submitSize = await submit.boundingBox()
+  assert.ok(submitSize.height >= 44 && submitSize.width >= 44)
+  assert.ok(await singleMode.isChecked())
+  assert.equal(await importer.getByRole('radiogroup', { name: '导入方式' }).count(), 1)
+  await page.screenshot({ path: resolve(root, `.cache/reauth-ui/import-form-${width}.png`), animations: 'disabled' })
+  assert.ok(!await modelList.isVisible())
+  const settings = importer.locator('button[aria-controls="import-options"]')
+  if (width < 640) {
+    assert.equal(await settings.getAttribute('aria-expanded'), 'false')
+    await settings.click()
+    assert.equal(await settings.getAttribute('aria-expanded'), 'true')
+  }
+  await singleMode.press('ArrowRight')
+  assert.ok(await batchMode.isChecked())
+  assert.ok(await importer.getByLabel('批量登录资料', { exact: true }).isVisible())
+  await batchMode.press('ArrowLeft')
+  await submit.click()
+  assert.ok(await email.evaluate(el => el === document.activeElement))
+  assert.equal(await email.getAttribute('aria-invalid'), 'true')
+  assert.ok(await importer.getByRole('alert').filter({ hasText: '请填写邮箱' }).isVisible())
+  assert.equal(await child.evaluate(() => window.__calls.filter(c => c.path === 'api/import').length), 0)
+  await savedNotes.locator('..').click()
+  assert.ok(await importer.getByLabel('导入账号备注', { exact: true }).isVisible())
+  await savedNotes.locator('..').click()
+  assert.equal(await importer.getByLabel('导入账号备注', { exact: true }).count(), 0)
+  assert.equal(await scope.getByLabel('导入手机验证').count(), 0)
+  assert.equal(await scope.getByLabel('导入工作区 ID', { exact: true }).getAttribute('placeholder'), '留空默认使用返回列表中的首个工作区')
+  assert.ok((await scope.getByLabel('导入账号模型列表').inputValue()).split('\n').includes('gpt-6.3-astra'))
+  const pastedEmail = 'fixture+import@icloud.com', pastedPassword = 'fixture&password@@ value '
+  assert.equal(await scope.getByRole('spinbutton', { name: '导入账号权重', exact: true }).inputValue(), '5')
+  assert.equal(await scope.getByRole('switch', { name: '导入完成后启用调度', exact: true }).isChecked(), true)
+  assert.equal(await scope.getByRole('checkbox', { name: '将登录资料保存到 CPR 账号备注，供后续自动重新授权使用', exact: true }).isChecked(), true)
+  for (const label of ['粘贴登录资料', '导入账号邮箱']) {
+    for (const [prefix, suffix] of [['', ''], ['', ' '], [' \r\n', '\r\n\t\u00a0']]) {
+      await paste(scope, label, `${prefix}${pastedEmail}----${pastedPassword}----${pastedSecret}${suffix}`)
+      assert.equal(await scope.getByLabel('导入账号邮箱', { exact: true }).inputValue(), pastedEmail)
+      assert.equal(await scope.getByLabel('导入账号密码', { exact: true }).inputValue(), pastedPassword)
+      assert.equal(await scope.getByLabel('导入账号 2FA 密钥', { exact: true }).inputValue(), pastedSecret)
+      assert.equal(await scope.getByText('登录资料已填入，请核对后导入', { exact: true }).isVisible(), true)
+    }
+  }
+  for (const invalid of [`${pastedEmail}----bad----not-base32!`, `${pastedEmail}----bad\npassword----${pastedSecret}`, `${pastedEmail}----bad----${pastedSecret}\r\nother@example.com----bad----${pastedSecret}`]) {
+    await paste(scope, '粘贴登录资料', invalid)
+    await scope.getByRole('alert').filter({ hasText: '粘贴格式无效' }).waitFor()
+    assert.equal(await scope.getByLabel('导入账号密码', { exact: true }).inputValue(), pastedPassword)
+  }
+  await paste(scope, '粘贴登录资料', `${pastedEmail}----${pastedPassword}----${pastedSecret}`)
+  assert.equal(await email.getAttribute('aria-invalid'), null)
+  const originalModels = await modelList.inputValue()
+  await modelSummary.click()
+  await modelList.fill('abc,abc，def')
+  assert.match(await modelSummary.innerText(), /仅允许 2 个模型/)
+  await modelList.fill('')
+  await modelSummary.click()
+  if (width < 640) await settings.click()
+  await submit.click()
+  assert.ok(await modelList.isVisible())
+  assert.ok(await modelList.evaluate(el => el === document.activeElement))
+  assert.equal(await child.evaluate(() => window.__calls.filter(c => c.path === 'api/import').length), 0)
+  await modelList.fill(originalModels)
+  await importer.getByRole('spinbutton', { name: '导入账号权重' }).fill('101')
+  if (width < 640) await settings.click()
+  await submit.click()
+  assert.ok(await importer.getByRole('spinbutton', { name: '导入账号权重' }).evaluate(el => el === document.activeElement))
+  await importer.getByRole('spinbutton', { name: '导入账号权重' }).fill('5')
+  await modelSummary.click()
+  assert.equal(await importer.getByRole('alert').count(), 0)
+  await scope.getByRole('checkbox', { name: '测试组', exact: true }).locator('..').click()
+  assert.ok(await importer.getByText('已选 1 个', { exact: true }).isVisible())
+  await scope.getByRole('combobox', { name: '导入账号出站代理', exact: true }).click()
+  await scope.getByRole('option', { name: '测试代理 · http://127.0.0.1:21001', exact: true }).click()
+  await scope.getByText('CPR 自动处理代理认证，无需绑定账号或填写密码').waitFor()
+  assert.equal(await scope.getByLabel('代理密码', { exact: true }).count(), 0)
+  const manualProxy = scope.getByRole('checkbox', { name: '本次登录手动填写代理认证' }).locator('..')
+  await manualProxy.click()
+  await scope.getByLabel('代理密码', { exact: true }).fill('discard-me')
+  await manualProxy.click()
+  await scope.getByRole('button', { name: '登录并导入 CPR', exact: true }).click()
+  await scope.getByText('导入任务已提交，可在下方查看进度', { exact: true }).waitFor()
+  assert.equal(await scope.getByLabel('导入账号密码', { exact: true }).inputValue(), '')
+  assert.equal(await scope.getByLabel('导入账号 2FA 密钥', { exact: true }).inputValue(), '')
+  const imported = await child.evaluate(() => JSON.parse(window.__calls.find(c => c.path === 'api/import').body))
+  assert.equal(imported.outboundProxyId, 'p1'); assert.equal(imported.loginProxyUrl, '')
+  assert.equal(imported.email, pastedEmail); assert.equal(imported.password, pastedPassword); assert.equal(imported.totpSecret, pastedSecret)
+  assert.equal(imported.settings.weight, 5); assert.equal(imported.settings.enabled, true); assert.equal(imported.workspaceId, '')
+  assert.deepEqual(imported.settings.groupIds, ['g1']); assert.equal(imported.saveLoginNotes, true); assert.equal(imported.transport, 'prefer_websocket')
+  const phone = scope.getByLabel('导入验证手机号')
+  const sms = scope.getByLabel('六位短信验证码')
+  const send = scope.getByRole('button', { name: '发送短信验证码' })
+  await phone.waitFor()
+  assert.equal(await sms.count(), 0)
+  const phoneBox = await phone.boundingBox(), emailBox = await scope.getByLabel('导入账号邮箱').boundingBox()
+  assert.ok(width > 920 ? phoneBox.x > emailBox.x + emailBox.width : phoneBox.y < emailBox.y)
+  await phone.fill('1234')
+  assert.equal(await send.isDisabled(), true)
+  await phone.fill('+1 202 555 0123')
+  await send.click()
+  const rejected = scope.getByRole('alert').filter({ hasText: 'This phone number is invalid.' })
+  await rejected.waitFor()
+  assert.match(await rejected.innerText(), /HTTP 400.*phone_number_invalid/)
+  assert.equal(await sms.count(), 0)
+  assert.equal(await phone.inputValue(), '')
+  const retry = scope.getByRole('button', { name: '换号重试', exact: true })
+  assert.equal(await retry.isDisabled(), true)
+  await phone.fill('+1 202 555 0145')
+  await retry.click()
+  await sms.waitFor()
+  assert.equal(await rejected.count(), 0)
+  assert.equal(await phone.count(), 0)
+  const verify = scope.getByRole('button', { name: '验证并继续导入' })
+  await sms.fill('12345')
+  assert.equal(await verify.isDisabled(), true)
+  await sms.fill('012345')
+  await verify.click()
+  await sms.waitFor({ state: 'detached' })
+  assert.deepEqual(await child.evaluate(() => window.__calls.filter(c => c.path === 'api/import-phone').map(c => JSON.parse(c.body))), [
+    { requestId: `${imported.requestId}:import`, action: 'send', value: '+12025550123' },
+    { requestId: `${imported.requestId}:import`, action: 'send', value: '+12025550145', attempt: 1 },
+    { requestId: `${imported.requestId}:import`, action: 'verify', value: '012345' }
+  ])
+  await scope.getByText('详细日志（1）', { exact: true }).click()
+  const importLog = scope.getByLabel('任务详细日志', { exact: true })
+  await importLog.waitFor(); assert.match(await importLog.innerText(), /授权确认.*HTTP 200/)
+  assert.ok(!(await importLog.innerText()).includes(pastedPassword))
+  await batchMode.click()
+  const batchInput = scope.getByLabel('批量登录资料', { exact: true })
+  const firstLine = `batch-first@example.com---- batch password ----${pastedSecret}`
+  await batchInput.fill(`${firstLine}\ninvalid-row`)
+  await scope.getByRole('button', { name: '批量登录并导入 CPR', exact: true }).click()
+  await scope.getByRole('alert').filter({ hasText: '第 2 行格式无效' }).waitFor()
+  assert.ok(await batchInput.evaluate(el => el === document.activeElement))
+  assert.equal(await child.evaluate(() => window.__calls.filter(c => c.path === 'api/import-batch').length), 0)
+  await batchInput.fill(`\r\n${firstLine}\r\n\r\nbatch-second@example.com----second-password----${pastedSecret}\n`)
+  await scope.getByRole('button', { name: '批量登录并导入 CPR', exact: true }).click()
+  await scope.getByText('2 个导入任务已排队，可在下方逐项查看进度', { exact: true }).waitFor()
+  assert.equal(await batchInput.inputValue(), '')
+  const batchPayload = await child.evaluate(() => JSON.parse(window.__calls.find(c => c.path === 'api/import-batch').body))
+  assert.equal(batchPayload.accounts.length, 2); assert.equal(batchPayload.accounts[0].password, ' batch password ')
+  assert.deepEqual(batchPayload.accounts.map(a => a.name), ['batch-first@example.com', 'batch-second@example.com'])
+  for (const a of batchPayload.accounts) { assert.equal(a.workspaceId, ''); assert.deepEqual(a.settings.groupIds, ['g1']); assert.equal('line' in a, false) }
+  await scope.getByText('batch-first@example.com', { exact: true }).waitFor()
+  await scope.getByText('batch-second@example.com', { exact: true }).waitFor()
+  assert.ok(!(await scope.getByRole('region', { name: '账号导入', exact: true }).innerText()).includes('batch password'))
+  const size = await child.evaluate(() => ({ width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }))
+  assert.ok(size.scroll <= size.width + 1, JSON.stringify(size)); assert.deepEqual(errors, [])
+  await page.screenshot({ path: resolve(root, `.cache/reauth-ui/import-${width}.png`), fullPage: true })
+  console.log(`PASS import layout, keyboard navigation, field feedback, payload and secret clearing at ${width}px`)
+}

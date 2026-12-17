@@ -24,7 +24,7 @@ accounts[0].groups.push({ id: 'g2', name: 'Shared Group', privateField: 'fixture
 free.groups = []
 const revisions = new Map(accounts.map(a => [a.id, 1]))
 const records = new Map(), handles = new Map(), starts = [], completes = []
-const disables = [], saves = [], credentials = new Map()
+const disables = [], enables = [], saves = [], credentials = new Map()
 const proxies = [{ name: 'Fixture Proxy', hasAuthentication: true, id: 'proxy_default', endpoint: 'http://127.0.0.1:21001', enabled: true, revision: 1 }]
 const accountProxies = new Map()
 const importFlows = new Map(), importTransports = new Map(), importUpdates = []
@@ -36,7 +36,14 @@ function pageOf(items, requested, size) {
   return { items: items.slice((requested - 1) * size, requested * size), page: { page: requested, totalPages: Math.ceil(items.length / size) } }
 }
 function credential(a) {
-  return { account_id: a.id, provider_id: 'openai', credential_revision: revisions.get(a.id), facts: { name: a.name, authentication_kind: 'oauth', material: { schema_version: 1, installation_id: '3d07c9c6-3b57-4a12-a51d-1e21df254477', transport: 'http', principal: { oauth_subject: 'original-subject', poid: null }, access_token: 'old-access', refresh_token: 'old-secret-rt', id_token: 'old-id', oauth_client_id: 'fixture', oauth_scope: 'openid', cookies: [{ name: 'fixture', value: 'fixture-cookie' }] }, email: a.email, upstream_user_id: a.userId, upstream_account_id: a.accountId, plan_type: a.planType, has_refresh_token: true, access_token_expires_at_ms: null, next_refresh_at_ms: null } }
+  const material = {
+    schema_version: 2, installation_id: '3d07c9c6-3b57-4a12-a51d-1e21df254477', transport: 'http',
+    principal: { oauth_subject: 'original-subject', poid: null },
+    access_token: 'old-access', refresh_token: 'old-secret-rt', id_token: 'old-id',
+    client_id: 'fixture', scopes: ['openid'],
+    cookies: [{ name: 'fixture', value: 'fixture-cookie', domain: 'chatgpt.com', path: '/', host_only: true, secure: true, expires_at: null }]
+  }
+  return { account_id: a.id, provider_id: 'openai', credential_revision: revisions.get(a.id), facts: { name: a.name, authentication_kind: 'oauth', material, email: a.email, upstream_user_id: a.userId, upstream_account_id: a.accountId, plan_type: a.planType, has_refresh_token: true, access_token_expires_at_ms: null, next_refresh_at_ms: null } }
 }
 let child, buffer, pending, ready, scheduler, sequence = 99, errors = '', failComplete = false
 function send(input, payload = Buffer.alloc(0)) {
@@ -57,10 +64,41 @@ function send(input, payload = Buffer.alloc(0)) {
   head.writeUInt32BE(json.length); head.writeBigUInt64BE(BigInt(request.length + encoded.length + payload.length), 4)
   child.stdin.write(Buffer.concat([head, json, request, encoded, payload]))
 }
+const proxyCalls = []
 const result = (id, value = {}, payload) => send({ type: 'result', id, result: value }, payload)
 async function callback(meta, payload) {
+  if (meta.method === 'host.http.proxy') {
+    const { proxy_id, request } = meta.params
+    assert.ok(proxies.some(p => p.id === proxy_id && p.enabled))
+    proxyCalls.push(proxy_id)
+    const headers = Object.fromEntries(request.headers.map(([k,v]) => [k, Buffer.from(v).toString()]))
+    for (const name of ['connection', 'host', 'content-length', 'proxy-authorization']) assert.ok(!(name in headers))
+    if (proxy_id === 'broken') return result(meta.id, { invalid: 'fixture-password' })
+    const first = request.method === 'POST'
+    if (first) {
+      assert.equal(request.url, 'https://auth.openai.com/fixture')
+      assert.equal(payload.toString(), 'demo=1')
+    } else {
+      assert.equal(request.method, 'GET')
+      assert.equal(request.url, 'https://auth.openai.com/next')
+      assert.equal(headers.cookie, 'one=fixture-cookie; two=2')
+    }
+    const replyHeaders = first ? [['location', '/next'], ['set-cookie', 'one=fixture-cookie; Path=/'], ['set-cookie', 'two=2; Path=/']] : [['content-type', 'application/json']]
+    const stream = randomUUID()
+    handles.set(stream, first ? [] : [Buffer.from('{"ok":'), Buffer.from('true}')])
+    return result(meta.id, { status: first ? 302 : 200, http_version: 'HTTP/1.1', stream, trailers: [], headers: replyHeaders.map(([k,v]) => [k, [...Buffer.from(v)]]) })
+  }
+  if (meta.method === 'host.http.stream_read') {
+    const chunk = handles.get(meta.params.stream).shift()
+    if (!chunk) handles.delete(meta.params.stream)
+    return result(meta.id, { eof: !chunk }, chunk)
+  }
   const data = payload.length ? JSON.parse(payload.toString()) : meta.params
-  if (meta.method === 'host.auth.get_runtime') { assert.ok(payload.length); assert.deepEqual(meta.params, {}); return result(meta.id, {}, { account_id: data.account_id, provider_id: 'openai', credential_revision: revisions.get(data.account_id), credential_state: data.account_id === 'same_expired' ? 'expired' : 'ready' }) }
+  if (meta.method === 'host.auth.get_runtime') {
+    assert.ok(payload.length); assert.deepEqual(meta.params, {})
+    const expiry = data.account_id === 'activate_stale_token' ? Date.now() - 1000 : data.account_id === 'activate_missing_expiry' ? null : Date.now() + 3600000
+    return result(meta.id, {}, { account_id: data.account_id, provider_id: 'openai', credential_revision: revisions.get(data.account_id), credential_state: ['same_expired', 'activate_expired'].includes(data.account_id) ? 'expired' : 'ready', access_token_expires_at_ms: expiry })
+  }
   if (meta.method === 'host.auth.get') {
     assert.ok(payload.length); assert.deepEqual(meta.params, {}); assert.deepEqual(Object.keys(data), ['account_id'])
     const a = accounts.find(a => a.id === data.account_id)
@@ -70,8 +108,8 @@ async function callback(meta, payload) {
   if (meta.method === 'host.auth.save') {
     assert.ok(payload.length); assert.deepEqual(meta.params, {}); assert.equal(data.action, 'replace')
     const a = accounts.find(a => a.id === data.account_id), old = credentials.get(a.id)
-    assert.equal(a.enabled, a.id.startsWith('same_') && a.id !== 'same_disabled'); assert.equal(a.capacity.usedSlots, 0); assert.equal(data.credential_revision, revisions.get(a.id))
-    for (const key of ['installation_id', 'transport', 'cookies', 'oauth_client_id', 'oauth_scope']) assert.deepEqual(data.facts.material[key], old.facts.material[key])
+    assert.equal(a.enabled, a.id.startsWith('same_') && !['same_disabled', 'same_activate'].includes(a.id)); assert.equal(a.capacity.usedSlots, 0); assert.equal(data.credential_revision, revisions.get(a.id))
+    for (const key of ['schema_version', 'installation_id', 'transport', 'cookies', 'client_id', 'scopes', 'oauth_client_id', 'oauth_scope']) assert.deepEqual(data.facts.material[key], old.facts.material[key])
     assert.equal(data.facts.email, old.facts.email); assert.equal(data.facts.upstream_user_id, old.facts.upstream_user_id)
     assert.ok(data.facts.name.trim() && Buffer.byteLength(data.facts.name) <= 200 && !/\p{Cc}/u.test(data.facts.name))
     if (old.facts.name.trim()) assert.equal(data.facts.name, old.facts.name)
@@ -102,6 +140,7 @@ async function callback(meta, payload) {
     assert.equal(data.expected_version, old?.version ?? null)
     const version = (old?.version || 0) + 1
     const serialized = JSON.stringify(data.value)
+    assert.doesNotMatch(serialized, /120255501(23|45|46)|"054321"|Please use another number|Too many SMS requests|smsError/)
     assert.ok(Buffer.byteLength(serialized) <= 262144, 'Private state exceeds the manifest value limit')
     for (const secret of ['fixture-password', 'fixture:pass', 'secret-code', 'refreshToken', 'authorizationUrl', 'callbackUrl', 'fallback-private-rt', 'access_token', 'id_token', 'refresh_token', 'fixture-cookie']) {
       if (data.key === 'email-changes' && secret === 'fixture-password') {
@@ -125,29 +164,37 @@ async function callback(meta, payload) {
     else if (url.pathname === '/api/admin/proxies/accounts') {
       assert.equal(meta.params.method, 'GET'); assert.equal(url.searchParams.get('pageSize'), '200')
       const members = accounts.filter(a => (accountProxies.get(a.id) ?? 'proxy_default') === url.searchParams.get('proxyId') && (a.email.includes(url.searchParams.get('search') || '') || a.name.includes(url.searchParams.get('search') || '')))
-      dataReply = pageOf(members, Number(url.searchParams.get('page')), memberPageSize)
+      dataReply = pageOf(members.map(({ id, provider, authenticationKind, name, email }) =>
+        ({ id, provider, authenticationKind, name, email })), Number(url.searchParams.get('page')), memberPageSize)
     }
     else if (url.pathname === '/api/admin/account-groups/options') dataReply = pageOf(groups, Number(url.searchParams.get('page')), 200)
-    else if (url.pathname === '/api/admin/accounts') { assert.equal(meta.params.method, 'GET'); dataReply = { items: accounts } }
-    else if (url.pathname === '/api/admin/accounts/detail') { assert.equal(meta.params.method, 'GET'); dataReply = { account: accounts.find(a => a.id === url.searchParams.get('accountId')), credentialConfiguration: { transport: importTransports.get(url.searchParams.get('accountId')) || 'http' } } }
-    else if (url.pathname === '/api/admin/accounts/export') {
-      assert.equal(meta.params.method, 'GET'); assert.equal(url.searchParams.get('confirm'), 'export_sensitive_accounts')
-      const id = url.searchParams.get('accountIds'); assert.ok(!id.includes(','))
-      assert.ok(accounts.find(a => a.id === id).outboundProxyEndpoint, 'Direct accounts must not export proxy credentials')
-      const { accountId, userId, email } = accounts.find(a => a.id === id)
-      dataReply = { documents: [{ provider: 'openai', accounts: [{ accountId, userId, email, outboundProxyUrl: 'http://fixture:pass@127.0.0.1:21001', refreshToken: 'old-secret-rt' }] }] }
+    else if (url.pathname === '/api/admin/accounts') {
+      assert.equal(meta.params.method, 'GET')
+      dataReply = pageOf(accounts, Number(url.searchParams.get('page')), Number(url.searchParams.get('pageSize')))
     }
+    else if (url.pathname === '/api/admin/accounts/detail') { assert.equal(meta.params.method, 'GET'); dataReply = { account: accounts.find(a => a.id === url.searchParams.get('accountId')), credentialConfiguration: { transport: importTransports.get(url.searchParams.get('accountId')) || 'http' } } }
+    else if (url.pathname === '/api/admin/accounts/export') assert.fail('Platform proxies must never export accounts')
     else if (url.pathname === '/api/admin/accounts/oauth/start') {
       assert.equal(meta.params.method, 'POST'); starts.push(structuredClone(data)); status = 201
       if ('accountId' in data) { assert.deepEqual(Object.keys(data).sort(), ['accountId', 'name', 'provider']); dataReply = { flowId: `flow_${data.accountId}`, authorizationUrl: nativeAuthorization } }
       else { assert.deepEqual(Object.keys(data).sort(), ['name', 'outboundProxyId', 'provider']); const flowId = `import_flow_${importFlows.size}`; importFlows.set(flowId, data); dataReply = { flowId, authorizationUrl: nativeAuthorization } }
     }
     else if (url.pathname === '/api/admin/accounts/batch-update') {
-      assert.equal(meta.params.method, 'POST'); assert.deepEqual(Object.keys(data).sort(), ['accountIds', 'enabled']); assert.equal(data.accountIds.length, 1); assert.equal(data.enabled, false)
+      assert.equal(meta.params.method, 'POST'); assert.deepEqual(Object.keys(data).sort(), ['accountIds', 'enabled']); assert.equal(data.accountIds.length, 1); assert.equal(typeof data.enabled, 'boolean')
       const a = accounts.find(a => a.id === data.accountIds[0]); assert.equal(a.capacity.usedSlots, 0)
-      disables.push(a.id); dataReply = {}
-      if (a.id === 'fb_disable_failure') { status = 502; code = 50201 }
-      else { a.enabled = false; if (a.id === 'fb_disable_race') revisions.set(a.id, revisions.get(a.id) + 1); if (a.id === 'fb_inflight_race') a.capacity.usedSlots = 1 }
+      dataReply = {}
+      if (data.enabled) {
+        assert.equal(a.enabled, false)
+        assert.ok(revisions.get(a.id) > 1)
+        assert.ok(completes.some(c => c.flowId === `flow_${a.id}`) || saves.includes(a.id))
+        enables.push(a.id)
+        if (a.id === 'activate_rejected') { status = 502; code = 50201 }
+        else if (a.id !== 'activate_not_written') a.enabled = true
+      } else {
+        disables.push(a.id)
+        if (a.id === 'fb_disable_failure') { status = 502; code = 50201 }
+        else { a.enabled = false; if (a.id === 'fb_disable_race') revisions.set(a.id, revisions.get(a.id) + 1); if (a.id === 'fb_inflight_race') a.capacity.usedSlots = 1 }
+      }
     }
     else if (url.pathname === '/api/admin/accounts/update') {
       importUpdates.push(structuredClone(data)); const a = accounts.find(a => a.id === data.accountId); assert.ok(a)
@@ -168,7 +215,9 @@ async function callback(meta, payload) {
     else if (url.pathname === '/api/admin/accounts/oauth/complete') {
       assert.equal(meta.params.method, 'POST'); assert.deepEqual(Object.keys(data).sort(), ['callbackUrl', 'flowId', 'provider']); completes.push(structuredClone(data)); const a = accounts.find(a => `flow_${a.id}` === data.flowId)
       assert.ok(a); a.status = 'normal'; a.accessTokenExpiresAt = '2026-10-24T00:00:00Z'; dataReply = { accountId: a.id }; status = 201
-      if (failComplete) { status = 502; code = 50201; dataReply = null }
+      if (failComplete || a.id === 'activate_failed') { status = 502; code = 50201; dataReply = null }
+      else if ((a.id.startsWith('activate_') && a.id !== 'activate_no_revision') || a.id.startsWith('logout_')) revisions.set(a.id, revisions.get(a.id) + 1)
+      if (a.id === 'activate_busy') a.capacity.usedSlots = 1
     } else throw new Error(`Unexpected route ${url.pathname}`)
     const handle = randomUUID(); handles.set(handle, Buffer.from(JSON.stringify({ code, message: code === 200 ? 'ok' : 'secret-code fixture-password', data: dataReply })))
     return result(meta.id, { status, version: 'HTTP/1.1', headers: [], body: { kind: 'handle', handle }, response: null, session: false })
@@ -225,7 +274,7 @@ const check = name => { passed++; console.log(`PASS ${name}`) }
 try {
   await start()
   check('RPC v7 handshake uses SDK default stage budgets')
-  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 23); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
+  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 24); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-phone')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
   const largeContext = { method: 'GET', uri: '/plugin/api/jobs', http_version: 'HTTP/1.1', headers: [{ name: 'x-fixture', value: Buffer.alloc(70000, 'x').toString('base64') }], peer_addr: null, client_ip: null }
   const contextual = await call('management.handle', { method: 'GET', path: 'api/jobs', query: '', content_type: null, headers: [] }, Buffer.alloc(0), 'management', largeContext)
   assert.equal(contextual.result.status, 200); assert.ok(!contextual.payload.includes('fixture-private-context')); check('RPC v7 carries large request context separately from metadata and business JSON')
@@ -238,7 +287,7 @@ try {
   assert.equal((await submit(['good', 'good'])).status, 400); assert.equal((await submit(['../escape'])).status, 400); assert.equal((await submit([])).status, 400); check('Reject duplicate, malformed and empty selections')
   const requestId = randomUUID(); await submit(['good'], requestId); await submit(['good'], requestId); assert.equal(records.get('queue').value.jobs.length, 1); assert.equal(starts.length, 0); check('Submission is idempotent and GET/submission never starts a login')
   assert.equal((await submit(['good'])).status, 400); check('Concurrent submissions cannot duplicate an account')
-  const before = structuredClone(accounts.find(a => a.id === 'good')); await tick(); assert.equal(starts.length, 1); assert.equal(completes.length, 0); const done = await finish('good'); assert.equal(done.status, 'success'); const after = accounts.find(a => a.id === 'good'); for (const k of ['enabled', 'groups', 'notes', 'weight', 'concurrencyLimit', 'outboundProxyEndpoint', 'name', 'accountId', 'quotaLimits']) assert.deepEqual(after[k], before[k]); check('Real SDK process completes native OAuth start/complete and verifies unchanged configuration')
+  const before = structuredClone(accounts.find(a => a.id === 'good')); await tick(); assert.equal(starts.length, 1, job('good').message); assert.equal(completes.length, 0); const done = await finish('good'); assert.equal(done.status, 'success'); const after = accounts.find(a => a.id === 'good'); for (const k of ['enabled', 'groups', 'notes', 'weight', 'concurrencyLimit', 'outboundProxyEndpoint', 'name', 'accountId', 'quotaLimits']) assert.deepEqual(after[k], before[k]); check('Real SDK process completes native OAuth start/complete and verifies unchanged configuration')
   await submit(['disabled']); assert.equal((await finish('disabled')).status, 'success'); assert.equal(accounts.find(a => a.id === 'disabled').enabled, false); check('Disabled account remains disabled after reauthorization')
   const freeBefore = structuredClone(free); const freeStarts = starts.length, freeCompletes = completes.length; await submit(['free']); assert.equal((await finish('free')).status, 'success'); assert.equal(starts.length, freeStarts + 1); assert.equal(completes.length, freeCompletes + 1); for (const k of ['id', 'enabled', 'groups', 'notes', 'outboundProxyEndpoint', 'name', 'accountId', 'planType']) assert.deepEqual(free[k], freeBefore[k]); check('Free account completes original-account authorization while preserving proxy and configuration')
   for (const id of ['bad_notes', 'active', 'api_key', 'other_provider']) { const old = starts.length; await submit([id]); assert.equal((await finish(id)).status, 'failed'); assert.equal(starts.length, old) } check('Invalid notes, active requests and unsupported credentials stop before login')
@@ -259,12 +308,19 @@ try {
     const old = starts.length; await submit([a.id]); assert.equal((await finish(a.id)).status, 'failed'); assert.equal(starts.length, old)
   }
   check('Missing or malformed proxy state is not treated as permission to connect directly')
+  const noAuth = proxyAccount('proxy_no_auth')
+  proxies[0].hasAuthentication = false
+  await submit([noAuth.id])
+  assert.equal((await finish(noAuth.id)).status, 'success')
+  proxies[0].hasAuthentication = true
+  check('An unauthenticated proxy uses its bound endpoint without exporting sensitive accounts')
   const directChanged = proxyAccount('direct_changed'); directChanged.outboundProxyEndpoint = null
   await submit([directChanged.id]); await tick(); directChanged.outboundProxyEndpoint = proxies[0].endpoint
   const beforeDirectChange = completes.length; assert.equal((await finish(directChanged.id)).status, 'review'); assert.equal(completes.length, beforeDirectChange)
   check('Switching a direct account to a proxy during login prevents stale writeback')
   const offProxy = { ...proxies[0], id: 'proxy_disabled', enabled: false }; proxies.unshift(offProxy)
   const exact = proxyAccount('proxy_exact_binding'); await submit([exact.id]); assert.equal((await finish(exact.id)).status, 'success'); check('Same endpoint with different proxy credentials is resolved by exact account membership')
+  assert.deepEqual(proxyCalls, ['proxy_default', 'proxy_default'])
   const off = proxyAccount('proxy_disabled_account'); accountProxies.set(off.id, offProxy.id)
   const beforeDisabled = starts.length; await submit([off.id]); assert.equal((await finish(off.id)).status, 'failed'); assert.match(job(off.id).message, /代理已禁用/); assert.equal(starts.length, beforeDisabled); check('Disabled managed proxy blocks login even while the account still exposes its endpoint')
   const unknown = proxyAccount('proxy_unknown_binding'); accountProxies.set(unknown.id, 'unknown_proxy')
@@ -299,12 +355,42 @@ try {
     await submit([id]); await tick(); await finish(id)
     assert.equal(disables.length, beforeDisable); assert.equal(completes.length, beforeComplete)
     if (id === 'same_good' || id === 'same_legacy') {
-      assert.equal(job(id).status, 'success'); assert.equal(saves.length, beforeSave + 1); assert.equal(a.enabled, true); assert.equal(a.accountId, original.accountId)
+      assert.equal(job(id).status, 'success', job(id).message); assert.equal(saves.length, beforeSave + 1); assert.equal(a.enabled, true); assert.equal(a.accountId, original.accountId)
       assert.deepEqual(credentials.get(id).facts.material.principal, { oauth_subject: 'original-subject', poid: id === 'same_good' ? 'original-poid' : null })
       for (const key of ['id', 'email', 'userId', 'name', 'groups', 'notes', 'outboundProxyEndpoint', 'weight', 'concurrencyLimit', 'modelAccess']) assert.deepEqual(a[key], original[key])
     } else { assert.equal(job(id).status, 'review'); assert.equal(saves.length, beforeSave); assert.deepEqual(a, original) }
   }
   check('Verified original-workspace tokens write without disabling; subject must match the principal or previously saved ID token')
+  assert.match(job('same_missing_subject').message, /无法.*确认 OAuth 主体/)
+  assert.match(job('same_wrong_subject').message, /OAuth 主体与原账号不一致/)
+  {
+    const a = fallbackAccount('same_schema_v1'), previous = credential(a)
+    const material = previous.facts.material
+    material.schema_version = 1
+    material.oauth_client_id = material.client_id
+    material.oauth_scope = material.scopes.join(' ')
+    delete material.client_id
+    delete material.scopes
+    credentials.set(a.id, previous)
+    await submit([a.id])
+    assert.equal((await finish(a.id)).status, 'success')
+    assert.equal(credentials.get(a.id).facts.material.schema_version, 1)
+    assert.equal(credentials.get('same_good').facts.material.schema_version, 2)
+  }
+  check('CPR 3.66 and legacy OAuth credentials retain their original schema and registration fields')
+  for (const [id, version] of [['fb_future_schema', 3], ['same_missing_schema', undefined], ['same_invalid_schema', '2']]) {
+    const a = fallbackAccount(id), original = structuredClone(a), previous = credential(a)
+    previous.facts.material.schema_version = version
+    credentials.set(id, previous)
+    const calls = [saves.length, disables.length, completes.length]
+    await submit([id])
+    const done = await finish(id)
+    assert.equal(done.status, 'review')
+    assert.match(done.message, /凭据格式版本.*未提交凭据/)
+    assert.deepEqual([saves.length, disables.length, completes.length], calls)
+    assert.deepEqual(a, original)
+  }
+  check('Unknown or malformed credential schemas stop before disabling or saving the account')
   const longEmail = `same_long_email@${'a'.repeat(61)}.${'b'.repeat(61)}.${'c'.repeat(61)}.example.com`
   for (const [id, initialName, email, expectedName] of [
     ['same_unnamed', '', 'same_unnamed@example.com', 'same_unnamed@example.com'],
@@ -503,6 +589,33 @@ try {
     for (let i = 0; i < 100; i++) { await tick(); const j = records.get('queue').value.jobs.find(j => j.requestId === `${requestId}${suffix}`); if (!['queued', 'running'].includes(j.status)) return j; await new Promise(r => setTimeout(r, 20)) }
     throw new Error('Import did not finish')
   }
+  for (const id of ['unbound', 'broken']) proxies.push({ ...proxies.find(p => p.id === 'proxy_default'), id, accountCount: 0 })
+  const unbound = importPayload('managed-unbound', { outboundProxyId: 'unbound' })
+  assert.equal((await request('import', unbound)).status, 200)
+  assert.equal((await finishImport(unbound.requestId)).status, 'success')
+  assert.deepEqual(proxyCalls.slice(-2), ['unbound', 'unbound'])
+  const stale = importPayload('managed-stale', { outboundProxyId: 'unbound' })
+  const beforeStale = proxyCalls.length
+  assert.equal((await request('import', stale)).status, 200)
+  proxies.find(p => p.id === 'unbound').revision++
+  const staleJob = await finishImport(stale.requestId)
+  assert.equal(staleJob.status, 'failed')
+  assert.match(staleJob.message, /CPR 代理/)
+  assert.equal(proxyCalls.length, beforeStale)
+  check('A changed proxy revision stops the worker before the next HTTP call')
+  const beforeBroken = completes.length
+  const broken = importPayload('managed-broken', { outboundProxyId: 'broken' })
+  assert.equal((await request('import', broken)).status, 200)
+  const stopped = await finishImport(broken.requestId)
+  assert.equal(stopped.status, 'failed'); assert.match(stopped.message, /CPR 代理/)
+  assert.equal(proxyCalls.filter(id => id === 'broken').length, 1)
+  assert.equal(completes.length, beforeBroken)
+  const manual = importPayload('manual-import', { loginProxyUrl: 'http://fixture:pass@127.0.0.1:21001' })
+  const beforeManual = proxyCalls.length
+  assert.equal((await request('import', manual)).status, 200)
+  assert.equal((await finishImport(manual.requestId)).status, 'success')
+  assert.equal(proxyCalls.length, beforeManual)
+  check('Unbound CPR proxy handles redirect cookies and response streams, transport failure stops, manual override stays local')
   const phoneImport = importPayload('diagnostic_phone'), beforePhoneImport = completes.length
   assert.equal((await request('import', phoneImport)).status, 200)
   const phoneJob = await finishImport(phoneImport.requestId)
@@ -546,6 +659,63 @@ try {
   const beforeChangedImport = completes.length; assert.equal((await finishImport(changedImport.requestId)).status, 'review'); assert.equal(completes.length, beforeChangedImport)
   check('Changing selected proxy during import stops before account creation')
   const batch = (...labels) => ({ requestId: randomUUID(), accounts: labels.map(label => importPayload(label)) })
+  async function waitForPhone(requestId, step) {
+    for (let i = 0; i < 100; i++) {
+      await tick()
+      if (records.get('queue').value.jobs.find(j => j.requestId === requestId)?.step === step) return
+      await sleep(20)
+    }
+    throw new Error('Missing SMS step ' + step)
+  }
+  const smsBatch = batch('sms-import-cancel', 'sms-import-success')
+  assert.equal((await request('import-batch', smsBatch)).status, 200)
+  const [firstId, secondId] = [0, 1].map(i => `${smsBatch.requestId}:import:${i}`)
+  const sendPhone = (requestId, value = '+12025550123') => request('import-phone', { requestId, action: 'send', value })
+  const verifyPhone = (requestId, value = '054321') => request('import-phone', { requestId, action: 'verify', value })
+  await waitForPhone(firstId, 'import_phone')
+  assert.equal((await sendPhone(secondId)).status, 400)
+  assert.equal((await sendPhone(firstId, '+01234')).status, 400)
+  assert.equal((await verifyPhone(firstId)).status, 400)
+  assert.equal((await sendPhone(firstId)).status, 200)
+  assert.equal((await sendPhone(firstId)).status, 400)
+  await waitForPhone(firstId, 'import_sms_code')
+  assert.equal((await request('cancel', { requestId: firstId })).status, 200)
+  await waitForPhone(secondId, 'import_phone')
+  assert.equal((await sendPhone(secondId)).status, 200)
+  for (const [attempt, value] of [[1, '+12025550145'], [2, '+12025550146']]) {
+    let current
+    for (let i = 0; i < 100; i++) {
+      await tick()
+      current = (await request('jobs')).value.jobs.find(j => j.requestId === secondId)
+      if (current.phoneAttempt === attempt) break
+      await sleep(20)
+    }
+    assert.equal(current.step, 'import_phone')
+    assert.equal(current.phoneAttempt, attempt)
+    assert.match(current.smsError, /HTTP 400.*phone_number_invalid.*Please use another number/)
+    assert.equal((await request('import-phone', { requestId: secondId, action: 'send', value, attempt: attempt - 1 })).status, 400)
+    assert.equal((await verifyPhone(secondId)).status, 400)
+    assert.equal((await request('import-phone', { requestId: secondId, action: 'send', value, attempt })).status, 200)
+  }
+  await waitForPhone(secondId, 'import_sms_code')
+  assert.equal((await request('jobs')).value.jobs.find(j => j.requestId === secondId).smsError, undefined)
+  assert.equal((await verifyPhone(firstId)).status, 400)
+  assert.equal((await verifyPhone(secondId, '1234ab')).status, 400)
+  assert.equal((await request('reauth-email-code', { requestId: secondId, code: '054321' })).status, 400)
+  assert.equal((await verifyPhone(secondId)).status, 200)
+  assert.equal((await verifyPhone(secondId)).status, 400)
+  assert.equal((await finishImport(smsBatch.requestId, ':import:1')).status, 'success')
+  assert.ok(!accounts.some(a => a.email === smsBatch.accounts[0].email))
+  check('Manual SMS input stays bound to one active import and step across cancellation and batch continuation')
+  const limitedSms = importPayload('sms-import-limited')
+  assert.equal((await request('import', limitedSms)).status, 200)
+  const limitedId = limitedSms.requestId + ':import'
+  await waitForPhone(limitedId, 'import_phone')
+  assert.equal((await sendPhone(limitedId)).status, 200)
+  assert.equal((await finishImport(limitedSms.requestId)).status, 'failed')
+  assert.match((await request('jobs')).value.jobs.find(j => j.requestId === limitedId).message, /HTTP 429.*Too many SMS requests/)
+  assert.equal((await sendPhone(limitedId)).status, 400)
+  check('Repeated SMS rejections are transient and stale retries are refused, rate limiting ends the session')
   const badBatch = batch('batch-valid', 'batch-invalid'); badBatch.accounts[1].totpSecret = 'not-base32!'
   const beforeBadBatch = starts.length, beforeBadJobs = records.get('queue').value.jobs.length
   for (const value of [badBatch, { requestId: randomUUID(), accounts: [] }, batch('batch-duplicate', 'batch-duplicate'), batch('import-success'), { requestId: randomUUID(), accounts: Array.from({ length: 101 }, (_, i) => importPayload(`over-limit-${i}`)) }]) assert.equal((await request('import-batch', value)).status, 400)
@@ -593,7 +763,7 @@ try {
   assert.equal(records.get('queue').value.jobs.filter(j => j.requestId.startsWith(fullBatch.requestId + ':')).length, 100)
   assert.equal(starts.length, beforeFullBatch); await request('cancel', { requestId: null }); await tick(); assert.equal(starts.length, beforeFullBatch)
   check('A full 100-account batch fits state capacity and can be cancelled before any OAuth flow starts')
-  const autoConfig = { enabled: true, intervalMinutes: 1, cooldownHours: 24, allGroups: false, groupIds: ['g2'], includeUngrouped: false, statuses: ['error'], allPlans: false, plans: ['free'], enabledOnly: true }
+  const autoConfig = { enabled: true, intervalMinutes: 1, cooldownMinutes: 1440, retryCount: 0, allGroups: false, groupIds: ['g2'], includeUngrouped: false, statuses: ['error'], allPlans: false, plans: ['free'], enabledOnly: true }
   const autoAccount = make('automatic-selected'); autoAccount.groups = [groups[1]]; autoAccount.planType = ' Free '; accounts.push(autoAccount); revisions.set(autoAccount.id, 1)
   const skipped = make('automatic-wrong-plan'); skipped.groups = [groups[1]]; accounts.push(skipped); revisions.set(skipped.id, 1)
   assert.equal((await request('config', { enabled: true, automation: { ...autoConfig, statuses: [] } })).status, 400)
@@ -616,6 +786,59 @@ try {
   check('Successful manual verification clears the automatic block despite an older review record')
   assert.equal((await request('config', { enabled: true, automation: { ...autoConfig, enabled: false } })).status, 200)
   check('Maintenance scans intersect group/status/plan, persist configuration/cooldown and avoid duplicate authorization after restart')
+  // Isolate the revision race from other automation fixtures, including normal accounts.
+  const raceConfig = { ...autoConfig, cooldownMinutes: 1, groupIds: ['race'], allPlans: true, statuses: ['error', 'normal'] }
+  const queueState = () => records.get('queue').value
+  const rescan = async () => { queueState().last_scan_at = 0; await tick() }
+  const blocked = async id => (await request('jobs')).value.blockedAccountIds.includes(id)
+  await request('config', { enabled: true, automation: raceConfig })
+  for (const id of ['same_auto_refresh', 'auto_refresh_again', 'auto_config_change', 'fb_auto_change', 'auto_host_recovered']) {
+    const a = fallbackAccount(id)
+    a.groups = [{ id: 'race', name: 'Race' }]
+    const saved = saves.length, completed = completes.length, disabled = disables.length, started = starts.length
+    await rescan()
+    assert.equal(starts.at(-1).accountId, id)
+    const first = job(id).requestId
+    revisions.set(id, 2)
+    if (id === 'auto_config_change') a.weight++
+    const conflict = await finish(id)
+    assert.equal(saves.length, saved); assert.equal(completes.length, completed); assert.equal(disables.length, disabled)
+    if (id === 'auto_config_change' || id === 'fb_auto_change') {
+      assert.equal(conflict.status, 'review'); assert.ok(await blocked(id))
+      if (id === 'auto_config_change') assert.match(conflict.message, /账号配置发生变化/)
+      await rescan(); assert.equal(starts.length, started + 1)
+    } else {
+      assert.equal(conflict.step, 'revision_conflict', conflict.message)
+      assert.match(conflict.message, /从 1 变为 2.*重新登录一次/)
+      assert.equal(await blocked(id), false)
+      await stop(); await start(); await rescan(); assert.equal(starts.length, started + 1)
+      queueState().auto_attempts[id].at = Date.now() - 61000
+      if (id === 'auto_host_recovered') {
+        a.status = 'normal'; await rescan(); assert.equal(starts.length, started + 1)
+        assert.equal(queueState().auto_attempts[id], undefined)
+        accounts.splice(accounts.indexOf(a), 1)
+        check('Host recovery retires the pending conflict without logging in again')
+        continue
+      }
+      await rescan(); assert.equal(starts.length, started + 2)
+      assert.notEqual(job(id).requestId, first)
+      if (id === 'same_auto_refresh') {
+        assert.equal((await finish(id)).status, 'success')
+        assert.equal(saves.length, saved + 1); assert.equal(revisions.get(id), 3)
+        assert.equal(typeof queueState().auto_attempts[id], 'number')
+        check('Workspace revision race discards the stale result and reauthenticates once after restart, cooldown and matching error')
+      } else {
+        revisions.set(id, 3)
+        assert.equal((await finish(id)).status, 'review'); assert.ok(await blocked(id))
+        await rescan(); assert.equal(starts.length, started + 2); assert.equal(completes.length, completed)
+        await submit([id]); assert.equal((await finish(id)).status, 'success'); assert.equal(await blocked(id), false)
+        check('Repeated native revision races require manual recovery, with no stale callback replay')
+      }
+    }
+    accounts.splice(accounts.indexOf(a), 1)
+  }
+  await request('config', { enabled: true, automation: { ...raceConfig, enabled: false } })
+  check('Concurrent configuration changes and workspace switches remain blocked even if the revision also advanced')
   const quotaPaused = proxyAccount('quota_paused'); quotaPaused.status = 'quota_paused'; quotaPaused.planType = 'free'; quotaPaused.groups = [{ id: 'quota-only', name: 'Quota only' }]
   const quotaConfig = { ...autoConfig, groupIds: ['quota-only'] }
   assert.equal((await request('accounts')).value.accounts.find(a => a.id === quotaPaused.id).status, 'quota_paused')
@@ -660,7 +883,7 @@ try {
   const loggedOut = accounts.find(a => a.id === 'logout_good'); assert.equal(loggedOut.enabled, false)
   for (const key of ['notes', 'groups', 'weight', 'concurrencyLimit', 'name', 'accountId', 'outboundProxyEndpoint']) assert.deepEqual(loggedOut[key], logoutBefore[key])
   assert.equal(starts.length, logoutStartCount); assert.equal(completes.length, logoutCompleteCount); assert.equal(saves.length, logoutSaveCount)
-  assert.equal(records.get('queue').value.auto_attempts.logout_good, 9007199254740991)
+  assert.equal(records.get('queue').value.auto_attempts.logout_good, 9007199254740990)
   check('Logout uses stored credentials without notes or OAuth login, disables scheduling, preserves settings and deduplicates requests across action types')
   for (const [id, expected] of [['logout_rejected', 'failed'], ['logout_uncertain', 'review']]) {
     await logoutRequest([id]); const done = await finish(id); assert.equal(done.status, expected); assert.equal(accounts.find(a => a.id === id).enabled, false)
@@ -689,7 +912,7 @@ try {
   const beforeLogoutAuto = starts.length; records.get('queue').value.last_scan_at = 0; await tick()
   assert.equal(job('logout_good').kind, 'logout'); assert.equal(starts.length, beforeLogoutAuto)
   await request('config', { enabled: true, automation: { ...logoutAutoConfig, enabled: false } })
-  await stop(); await start(); assert.equal(records.get('queue').value.auto_attempts.logout_good, 9007199254740991)
+  await stop(); await start(); assert.equal(records.get('queue').value.auto_attempts.logout_good, 9007199254740990)
   check('Logout intent blocks automatic relogin, including disabled-account scans and plugin restart')
 
   assert.deepEqual((await request('email-settings')).value, { emailSuffix: '' })
@@ -770,6 +993,192 @@ try {
   assert.deepEqual((await request('email-settings', { emailSuffix: '' })).value, { emailSuffix: '' })
   assert.ok(records.get('email-changes').value.records.some(r => r.requestId === lostEmail.requestId && r.credentials))
   check('Clearing the saved suffix while disabled preserves existing email-change history and credentials')
+
+  assert.equal((await request('jobs')).value.enableAfterReauth, false)
+  assert.equal((await request('config', { enabled: true, enableAfterReauth: 'true' })).status, 400)
+  assert.equal((await request('config', { enabled: true, enableAfterReauth: true })).value.enableAfterReauth, true)
+  await stop(); await start()
+  assert.equal((await request('jobs')).value.enableAfterReauth, true)
+  assert.equal((await request('config', { enabled: true })).value.enableAfterReauth, true)
+  check('Enable-after-reauth defaults off, requires a boolean, survives restart and is preserved by old config requests')
+
+  const paused = id => { const a = proxyAccount(id); a.enabled = false; return a }
+  const firstActivated = paused('activate_single')
+  const preserved = structuredClone(firstActivated)
+  const secondActivated = fallbackAccount('same_activate')
+  secondActivated.enabled = false
+  await submit([firstActivated.id, secondActivated.id])
+  for (const account of [firstActivated, secondActivated]) {
+    const result = await finish(account.id)
+    assert.equal(result.status, 'success')
+    assert.match(result.message, /已启用调度/)
+    assert.equal(account.enabled, true)
+  }
+  for (const k of ['id', 'name', 'groups', 'notes', 'weight', 'concurrencyLimit', 'modelAccess', 'quotaLimits', 'outboundProxyEndpoint', 'accountId']) assert.deepEqual(firstActivated[k], preserved[k])
+  assert.deepEqual(enables, ['activate_single', 'same_activate'])
+  check('Normal native and same-workspace credential writeback in one batch only enable verified accounts, preserving other settings')
+
+  const already = proxyAccount('activate_already')
+  const previouslyLoggedOut = accounts.find(a => a.id === 'logout_good')
+  previouslyLoggedOut.notes = make('logout_good').notes
+  await submit([already.id, previouslyLoggedOut.id])
+  assert.equal((await finish(already.id)).status, 'success'); assert.ok(already.enabled)
+  assert.match((await finish(previouslyLoggedOut.id)).message, /手动启用/); assert.equal(previouslyLoggedOut.enabled, false)
+  const automatic = proxyAccount('activate_auto')
+  const excluded = paused('activate_excluded')
+  excluded.status = 'disabled'
+  automatic.groups = excluded.groups = [{ id: 'activate-only', name: 'Activate test' }]
+  const activateAuto = { ...logoutAutoConfig, groupIds: ['activate-only'], statuses: ['error'], enabledOnly: false }
+  assert.equal((await request('config', { enabled: true, automation: activateAuto })).status, 200)
+  const scan = await tick()
+  assert.equal(scan.status, 200, JSON.stringify(scan.value))
+  assert.equal(job(automatic.id)?.status, 'running')
+  assert.equal(job(excluded.id), undefined)
+  assert.equal((await finish(automatic.id)).status, 'success'); assert.equal(automatic.enabled, true)
+  assert.equal(job(automatic.id).automatic, true)
+  assert.equal(excluded.enabled, false)
+  await request('config', { enabled: true, automation: { ...activateAuto, enabled: false } })
+  assert.deepEqual(enables, ['activate_single', 'same_activate'])
+  check('The new setting does not expand automatic scan matches, rewrite enabled accounts, or remove logout holds')
+
+  const nativeFailures = ['activate_failed', 'activate_busy', 'activate_expired', 'activate_stale_token', 'activate_missing_expiry', 'activate_no_revision']
+  for (const id of nativeFailures) {
+    const a = paused(id)
+    await submit([id])
+    const result = await finish(id)
+    assert.equal(result.status, 'review')
+    assert.equal(a.enabled, false)
+  }
+  assert.equal(enables.length, 2)
+  for (const id of ['activate_rejected', 'activate_not_written']) {
+    const a = paused(id); await submit([id])
+    const beforeEnable = enables.length
+    assert.equal((await finish(id)).status, 'review')
+    assert.equal(a.enabled, false)
+    await tick(); await tick()
+    assert.equal(enables.length, beforeEnable + 1)
+  }
+  const switchedOff = paused('activate_disabled_midflight'); await submit([switchedOff.id]); await tick()
+  assert.equal(job(switchedOff.id).status, 'running')
+  await request('config', { enabled: true, enableAfterReauth: false })
+  assert.equal((await finish(switchedOff.id)).status, 'success'); assert.equal(switchedOff.enabled, false)
+  const switchedOn = paused('activate_enabled_midflight'); await submit([switchedOn.id]); await tick()
+  assert.equal(job(switchedOn.id).status, 'running')
+  await request('config', { enabled: true, enableAfterReauth: true })
+  assert.equal((await finish(switchedOn.id)).status, 'success'); assert.equal(switchedOn.enabled, false)
+  const changed = paused('activate_changed'); await submit([changed.id]); await tick(); changed.weight++
+  assert.equal((await finish(changed.id)).status, 'review'); assert.equal(changed.enabled, false)
+  assert.equal(enables.length, 4)
+  check('Failed or uncertain writebacks, busy accounts, runtime changes and policy changes do not enable an unverified account or replay')
+
+  const freeWithSetting = fallbackAccount('fb_enable_policy')
+  await submit([freeWithSetting.id]); assert.equal((await finish(freeWithSetting.id)).step, 'free'); assert.equal(freeWithSetting.enabled, false)
+  const forcedFree = fallbackAccount('free_fallback_no_candidates_policy')
+  await submit([forcedFree.id]); assert.equal((await finish(forcedFree.id)).status, 'failed')
+  assert.equal((await request('free-fallback', { sourceRequestId: job(forcedFree.id).requestId, requestId: randomUUID(), confirmation: 'fallback_free_and_disable' })).status, 200)
+  assert.equal((await finish(forcedFree.id)).step, 'free'); assert.equal(forcedFree.enabled, false)
+  const forceWithSetting = fallbackAccount('force_enable_policy')
+  await submit([forceWithSetting.id]); assert.equal((await finish(forceWithSetting.id)).status, 'failed')
+  assert.equal((await request('force-submit', { sourceRequestId: job(forceWithSetting.id).requestId, workspaceId: 'alternate-workspace', requestId: randomUUID(), confirmation: 'replace_workspace_and_disable' })).status, 200)
+  assert.equal((await finish(forceWithSetting.id)).status, 'success'); assert.equal(forceWithSetting.enabled, false)
+  assert.equal(enables.length, 4)
+  check('Free fallback and administrator-confirmed workspace replacement still disable scheduling with the setting on')
+
+  const importWithSetting = importPayload('import-keep-disabled', { settings: { ...payload.settings, enabled: false } })
+  assert.equal((await request('import', importWithSetting)).status, 200)
+  const importResult = await finishImport(importWithSetting.requestId)
+  assert.equal(importResult.status, 'success')
+  assert.equal(accounts.find(a => a.id === importResult.accountId).enabled, false)
+  assert.equal(enables.length, 4)
+  check('Enabling reauth scheduling never overrides the account import setting')
+
+  const options = ['enableAfterLogoutReauth', 'enableAfterReviewReauth', 'enableAfterFreeFallback', 'enableAfterWorkspaceChange']
+  const initial = (await request('jobs')).value
+  for (const option of options) {
+    assert.equal(initial[option], false)
+    assert.equal((await request('config', { enabled: true, [option]: 'true' })).status, 400)
+  }
+  const policy = async key => {
+    const flags = Object.fromEntries(['enableAfterReauth', ...options].map(name => [name, name === key]))
+    const saved = await request('config', { enabled: true, ...flags })
+    assert.equal(saved.status, 200)
+    for (const [name, value] of Object.entries(flags)) assert.equal(saved.value[name], value)
+  }
+  await policy('enableAfterLogoutReauth')
+  const trimmed = proxyAccount('activate_trimmed_logout')
+  await logoutRequest([trimmed.id]); assert.equal((await finish(trimmed.id)).step, 'logged_out')
+  queueState().jobs = queueState().jobs.filter(j => j.accountId !== trimmed.id)
+  // Simulate the shared v0.14.35 block with and without a retained logout result.
+  queueState().auto_attempts[directLogout.id] = Number.MAX_SAFE_INTEGER
+  const unknownHold = paused('activate_unknown_hold')
+  queueState().auto_attempts[unknownHold.id] = Number.MAX_SAFE_INTEGER
+  await stop(); await start()
+  const partialUpdate = (await request('config', { enabled: true })).value
+  assert.equal(partialUpdate.enableAfterLogoutReauth, true)
+  assert.equal(partialUpdate.enableAfterReauth, false)
+  const held = (await request('jobs')).value.blockedAccountIds
+  assert.ok(held.includes(trimmed.id) && held.includes(directLogout.id))
+  directLogout.notes = make(directLogout.id).notes
+  const untouched = paused('activate_normal_off')
+  await submit([trimmed.id, directLogout.id, unknownHold.id, untouched.id])
+  for (const a of [trimmed, directLogout]) {
+    assert.match((await finish(a.id)).message, /已启用调度/)
+    assert.equal(a.enabled, true)
+  }
+  for (const a of [unknownHold, untouched]) {
+    assert.equal((await finish(a.id)).status, 'success')
+    assert.equal(a.enabled, false)
+  }
+  check('Logout-only scheduling handles legacy logout records and trimmed new history without enabling ordinary or unknown holds')
+
+  await policy('enableAfterReviewReauth')
+  const reviewAccount = accounts.find(a => a.id === 'logout_uncertain')
+  reviewAccount.notes = make(reviewAccount.id).notes
+  const guarded = paused('activate_guarded')
+  failComplete = true
+  await submit([guarded.id]); assert.equal((await finish(guarded.id)).status, 'review')
+  assert.equal(guarded.enabled, false)
+  failComplete = false
+  await submit([reviewAccount.id, guarded.id])
+  for (const a of [reviewAccount, guarded]) {
+    assert.match((await finish(a.id)).message, /已启用调度/)
+    assert.equal(a.enabled, true)
+  }
+  check('Review opt-in only enables after a new verified writeback, never during an uncertain attempt')
+
+  await policy('enableAfterFreeFallback')
+  const freeAuto = fallbackAccount('fb_auto_on')
+  await submit([freeAuto.id]); assert.equal((await finish(freeAuto.id)).step, 'free')
+  assert.equal(freeAuto.enabled, true)
+  const freeManual = fallbackAccount('free_fallback_no_candidates_on')
+  await submit([freeManual.id]); assert.equal((await finish(freeManual.id)).status, 'failed')
+  assert.equal((await request('free-fallback', { sourceRequestId: job(freeManual.id).requestId, requestId: randomUUID(), confirmation: 'fallback_free_and_disable' })).status, 200)
+  assert.match((await finish(freeManual.id)).message, /已启用调度/)
+  assert.equal(freeManual.enabled, true)
+  const changeWorkspace = async id => {
+    const a = fallbackAccount(id)
+    await submit([id]); assert.equal((await finish(id)).status, 'failed')
+    assert.equal((await request('force-submit', { sourceRequestId: job(id).requestId, workspaceId: 'alternate-workspace', requestId: randomUUID(), confirmation: 'replace_workspace_and_disable' })).status, 200)
+    assert.equal((await finish(id)).status, 'success')
+    return a
+  }
+  assert.equal((await changeWorkspace('force_only_free')).enabled, false)
+  check('Free-only scheduling covers automatic and confirmed fallback while workspace replacement stays disabled')
+
+  await policy('enableAfterWorkspaceChange')
+  assert.equal((await changeWorkspace('force_policy_on')).enabled, true)
+  const freeOff = fallbackAccount('fb_only_workspace')
+  await submit([freeOff.id]); assert.equal((await finish(freeOff.id)).step, 'free')
+  assert.equal(freeOff.enabled, false)
+  const midflight = fallbackAccount('fb_midflight')
+  await policy('enableAfterFreeFallback')
+  await submit([midflight.id]); await tick()
+  assert.equal(job(midflight.id).status, 'running')
+  await request('config', { enabled: true, enableAfterFreeFallback: false })
+  assert.equal((await finish(midflight.id)).step, 'free')
+  assert.equal(midflight.enabled, false)
+  check('Workspace-only scheduling is independent and disabling fallback during a job prevents enabling')
+
 
   await stop(); assert.equal(errors, ''); console.log(`Verified ${passed} protocol scenarios`)
 } catch (error) { child?.kill(); console.error(error); process.exitCode = 1 }

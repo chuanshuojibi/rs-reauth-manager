@@ -38,7 +38,7 @@ def api(path):
 
 
 def parse_ver(text):
-    return tuple(int(p) for p in text.strip().lstrip("v").split("."))
+    return tuple(int(p) for p in text.strip().lstrip("v").split("-")[0].split("."))
 
 
 def satisfies(version, range_expr):
@@ -83,7 +83,11 @@ def main():
     ap.add_argument("--force", action="store_true", help="adapt even if upstream is within range")
     args = ap.parse_args()
 
-    latest = api(f"/repos/{UPSTREAM}/releases/latest")
+    # RC channel: follow highest host version incl. prereleases
+    # (3.66.0-rc.x ahead of stable 3.65.0). Stable 3.66.0 outranks
+    # its RCs when it ships; engines range already accepts it.
+    releases = api(f"/repos/{UPSTREAM}/releases?per_page=30")
+    latest = max(releases, key=lambda r: (parse_ver(r["tag_name"]), 0 if r["prerelease"] else 1))
     tag = latest["tag_name"]
     upstream_version = tag.lstrip("v")
     upstream = parse_ver(upstream_version)
@@ -100,7 +104,7 @@ def main():
 
     sha = resolve_tag_commit(tag)
     major, minor = upstream[0], upstream[1]
-    new_range = f">={major}.{minor}.0, <{major}.{minor + 1}.0"
+    new_range = f">={major}.{minor}.0-rc.0, <{major}.{minor + 1}.0"
     parts = [int(p) for p in current_version.split(".")]
     parts[-1] += 1
     new_version = ".".join(str(p) for p in parts)

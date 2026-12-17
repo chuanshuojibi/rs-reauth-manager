@@ -7,7 +7,9 @@ mod host;
 mod importing;
 mod logout;
 mod proxies;
+mod proxy_http;
 mod recovery;
+mod scheduling;
 mod worker;
 
 use gateway_plugin_sdk::{
@@ -117,10 +119,12 @@ pub struct Queue {
     automation: automation::Automation,
     #[serde(default, rename = "emailCodePolicy")]
     email_code_policy: EmailCodePolicy,
+    #[serde(flatten)]
+    scheduling: scheduling::Policy,
     #[serde(default)]
     last_scan_at: u64,
     #[serde(default)]
-    auto_attempts: std::collections::BTreeMap<String, u64>,
+    auto_attempts: std::collections::BTreeMap<String, automation::Attempt>,
 }
 fn trim_log_history(queue: &mut Queue) {
     // 宿主单条私有状态上限为 256 KiB，按完整状态大小清理较早日志
@@ -166,6 +170,7 @@ impl Default for Queue {
             enabled: true,
             automation: automation::Automation::default(),
             email_code_policy: EmailCodePolicy::default(),
+            scheduling: scheduling::Policy::default(),
             last_scan_at: 0,
             auto_attempts: Default::default(),
         }
@@ -174,6 +179,7 @@ impl Default for Queue {
 struct Manager {
     runtime: worker::Runtime,
     worker: Option<worker::Worker>,
+    last_sms_failure: Option<(String, String)>,
     recovered: bool,
     imports: std::collections::BTreeMap<String, importing::Import>,
     email_change: Option<email_change::Pending>,
@@ -203,12 +209,31 @@ struct ReauthEmailCode {
     code: String,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImportPhone {
+    request_id: String,
+    action: PhoneAction,
+    value: String,
+    #[serde(default)]
+    attempt: u32,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PhoneAction {
+    Send,
+    Verify,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Config {
     enabled: bool,
     automation: Option<automation::Automation>,
-    #[serde(rename = "emailCodePolicy")]
     email_code_policy: Option<EmailCodePolicy>,
+    enable_after_reauth: Option<bool>,
+    enable_after_logout_reauth: Option<bool>,
+    enable_after_review_reauth: Option<bool>,
+    enable_after_free_fallback: Option<bool>,
+    enable_after_workspace_change: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -268,6 +293,7 @@ fn registration() -> ManagementRegistration {
             ("GET", "api/options"),
             ("POST", "api/import"),
             ("POST", "api/import-batch"),
+            ("POST", "api/import-phone"),
             ("GET", "api/email-changes"),
             ("GET", "api/email-settings"),
             ("POST", "api/email-settings"),
@@ -376,91 +402,9 @@ async fn detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
     }
     a["_credentialRevision"] = runtime["credential_revision"].clone();
     a["_credentialState"] = runtime["credential_state"].clone();
+    a["_accessTokenExpiresAtMs"] = runtime["access_token_expires_at_ms"].clone();
     a["_proxyBinding"] = proxies::binding(host, &a).await?;
     Ok(a)
-}
-async fn proxy(host: &HostClient, a: &Value) -> Result<String, PluginFault> {
-    // 保留原账号直连设置；绑定代理的账号仍只使用其完整代理，不降级直连
-    if proxies::endpoint(a)?.is_none() {
-        return Ok(String::new());
-    }
-    // 只在内存中读取单账号完整代理，不保存导出材料
-    let id = a["id"].as_str().ok_or_else(|| fault("账号 ID 无效"))?;
-    let data = admin(
-        host,
-        "GET",
-        &query(
-            "/api/admin/accounts/export",
-            &[("accountIds", id), ("confirm", "export_sensitive_accounts")],
-        ),
-        None,
-    )
-    .await?;
-    proxy_from_export(&data, a)
-}
-
-// CPR 3.65 将标准账号列表展开到顶层，旧版保留 document 包装。
-fn exported_accounts(doc: &Value) -> Option<&[Value]> {
-    let accounts = match (doc.get("accounts"), doc.get("document")) {
-        (Some(accounts), None) => accounts,
-        (None, Some(document)) => document.get("accounts")?,
-        _ => return None,
-    };
-    accounts.as_array().map(Vec::as_slice)
-}
-
-// CPR FileAccount omits the local id. accountId is the upstream workspace.
-fn export_matches(row: &Value, expected: &Value) -> bool {
-    let Some(id) = expected["id"].as_str().filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    if let Some(local) = row.get("id") {
-        return local == id;
-    }
-    let mut matched = false;
-    for key in ["accountId", "userId", "email"] {
-        if expected[key].is_null() && row[key].is_null() {
-            continue;
-        }
-        let (Some(a), Some(b)) = (expected[key].as_str(), row[key].as_str()) else {
-            return false;
-        };
-        if !(a == b || (key == "email" && a.eq_ignore_ascii_case(b))) {
-            return false;
-        }
-        matched |= !a.trim().is_empty();
-    }
-    matched
-}
-
-fn proxy_from_export(data: &Value, expected: &Value) -> Result<String, PluginFault> {
-    let docs = data["documents"]
-        .as_array()
-        .ok_or_else(|| fault("账号代理读取失败"))?;
-    if docs.len() != 1 || docs[0]["provider"] != "openai" {
-        return Err(fault("账号代理读取失败"));
-    }
-    let accounts = exported_accounts(&docs[0]).ok_or_else(|| fault("账号代理读取失败"))?;
-    if accounts.len() != 1 || !export_matches(&accounts[0], expected) {
-        return Err(fault("账号代理匹配失败"));
-    }
-    let text = accounts[0]["outboundProxyUrl"]
-        .as_str()
-        .ok_or_else(|| fault("原账号代理信息不可用"))?;
-    let url = url::Url::parse(text).map_err(|_| fault("原账号代理格式无效"))?;
-    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none()
-    {
-        return Err(fault("原账号代理协议不受支持"));
-    }
-    let mut endpoint = url;
-    let mismatch = || fault("导出代理与账号绑定地址不一致");
-    endpoint.set_username("").map_err(|_| mismatch())?;
-    endpoint.set_password(None).map_err(|_| mismatch())?;
-    let bound = proxies::endpoint(expected)?.ok_or_else(mismatch)?;
-    if endpoint != url::Url::parse(bound).map_err(|_| mismatch())? {
-        return Err(mismatch());
-    }
-    Ok(text.into())
 }
 async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
     let mut rows = vec![];
@@ -507,25 +451,88 @@ fn protocol_error(code: &str) -> &'static str {
         "state" => "OAuth state 校验失败，已停止写回",
         "proxy" => "原账号代理连接失败",
         "limited" => "上游登录限流，请稍后手动重试",
-        "account" => "账号已被上游停用或删除，无法继续授权",
         _ => "协议登录未完成，协议未提供具体失败阶段，未自动重试",
     }
 }
 impl Manager {
+    // 发码错误仅附加到管理页面响应，不写入持久化队列或日志
+    fn attach_sms_feedback(&self, jobs: &mut Value) -> Result<(), PluginFault> {
+        let jobs = jobs
+            .as_array_mut()
+            .ok_or_else(|| fault("任务列表格式无效"))?;
+        for job in jobs.iter_mut().filter(|job| job["kind"] == "import") {
+            if job["status"] == "running"
+                && let Some(current) = self
+                    .worker
+                    .as_ref()
+                    .filter(|w| job["requestId"] == w.request_id)
+            {
+                let output = current
+                    .output
+                    .lock()
+                    .map_err(|_| fault("协议进度读取失败"))?;
+                if matches!(
+                    output.step.as_str(),
+                    "import_phone"
+                        | "import_sms_sending"
+                        | "import_sms_code"
+                        | "import_sms_verifying"
+                ) {
+                    job["step"] = json!(output.step);
+                    if let Some(error) = &output.sms_error {
+                        job["smsError"] = json!(error);
+                        job["phoneAttempt"] = json!(output.phone_attempt);
+                    }
+                }
+            } else if job["status"] == "failed"
+                && let Some((id, error)) = &self.last_sms_failure
+                && job["requestId"] == *id
+            {
+                job["message"] = json!(format!(
+                    "{} · OpenAI · {error}",
+                    job["message"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn login_worker(
+        &mut self,
+        queue: &Queue,
+        request_id: &str,
+        kind: &str,
+    ) -> Result<&mut worker::Worker, PluginFault> {
+        if !queue.enabled
+            || !queue.jobs.iter().any(|job| {
+                job.request_id == request_id && job.kind == kind && job.status == "running"
+            })
+        {
+            return Err(fault("授权会话已结束"));
+        }
+        self.worker
+            .as_mut()
+            .filter(|worker| {
+                worker.request_id == request_id
+                    && now().saturating_sub(worker.started) <= JOB_TIMEOUT_MS
+            })
+            .ok_or_else(|| fault("授权会话已结束"))
+    }
+
     async fn recover(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         if self.recovered {
             return Ok(());
         }
         email_change::recover(host).await?;
         let (mut queue, version) = host::load(host).await?;
-        let mut changed = false;
+        let mut changed = queue.migrate_logout_holds();
         for job in &mut queue.jobs {
             if job.active() {
                 job.finish("interrupted", "插件进程已重启，请先检查原账号后手动重试");
                 if !matches!(job.kind.as_str(), "import" | "workspace") {
                     queue
                         .auto_attempts
-                        .insert(job.account_id.clone(), automation::BLOCKED);
+                        .insert(job.account_id.clone(), automation::Attempt::BLOCK);
                 }
                 changed = true;
             }
@@ -538,7 +545,7 @@ impl Manager {
     }
     async fn tick(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         self.recover(host).await?;
-        email_change::tick(self, host).await?;
+        email_change::tick(self, host, true).await?;
         if self.email_change.is_some() {
             return Ok(());
         }
@@ -553,6 +560,14 @@ impl Manager {
             let loaded = host::load(host).await?;
             queue = loaded.0;
             return self.start_queued(host, queue, loaded.1).await;
+        }
+        if let Some(current) = self.worker.as_mut()
+            && queue
+                .jobs
+                .iter()
+                .any(|job| job.request_id == current.request_id && job.status == "running")
+        {
+            current.forward_requests(host, JOB_TIMEOUT_MS).await?;
         }
         if let Some(mut current) = self.worker.take() {
             let (output, logs) = {
@@ -569,14 +584,26 @@ impl Manager {
             let Some(position) = position else {
                 return Err(fault("任务状态发生冲突，已停止协议进程"));
             };
+            let scheduling = queue.scheduling_decision(
+                &queue.jobs[position],
+                &current.snapshot,
+                output.as_ref().and_then(|result| result["event"].as_str()),
+            );
             let job = &mut queue.jobs[position];
             job.logs.extend(logs);
             job.trim_logs();
+            let transient = output.as_ref().is_some_and(automation::transient);
             if let Some(output) = output {
                 job.log("协议进程已返回结果，开始核对账号与宿主操作");
                 if job.kind == "logout" {
                     logout::finish(host, job, &current, &output).await;
                 } else if job.kind == "import" {
+                    if output["event"] == "error"
+                        && output["diagnostic"]["stage"] == "phone_send"
+                        && let Some(error) = worker::sms_feedback(&output)
+                    {
+                        self.last_sms_failure = Some((job.request_id.clone(), error));
+                    }
                     importing::finish(host, job, &current, &output).await;
                 } else if job.kind == "workspace" && output["event"] != "error" {
                     if output["event"] == "workspace_choices" {
@@ -593,6 +620,9 @@ impl Manager {
                         || job.selection_original_workspace_id.is_some()
                     {
                         job.finish("review", "指定工作区授权返回类型不匹配，未写回");
+                        queue
+                            .auto_attempts
+                            .insert(job.account_id.clone(), automation::Attempt::BLOCK);
                         host::save(host, &queue, version).await?;
                         return Ok(());
                     }
@@ -600,19 +630,27 @@ impl Manager {
                     job.step = "saving".into();
                     let result=async {
                         let latest=detail(host,&job.account_id).await?;
-                        require_idle(&latest)?;
-                        if settings(&latest)!=current.snapshot["settings"] || latest["_credentialRevision"] != current.snapshot["credentialRevision"] {return Err(fault("登录期间账号配置或凭据发生变化，已停止写回"))}
+                        recovery::unchanged(&latest, &current.snapshot, &current.snapshot["settings"])?;
                         let callback=output["callbackUrl"].as_str().ok_or_else(||fault("协议回调格式无效"))?;
                         let done=admin(host,"POST","/api/admin/accounts/oauth/complete",Some(json!({"provider":"openai","flowId":current.flow,"callbackUrl":callback}))).await?;
-                        if done["accountId"]!=job.account_id{return Err(fault("RS 写回账号与原账号不一致，请人工核对"))}
+                        if done["accountId"]!=job.account_id{return Err(fault("RS 写回账号与原账号不一致，请人工核对").into())}
                         let after=detail(host,&job.account_id).await?;
-                        if settings(&after)!=current.snapshot["settings"]{return Err(fault("授权已提交，但账号配置校验不一致，请人工核对"))}
-                        if after["status"]=="error"||!after["hasRefreshToken"].as_bool().unwrap_or(false){return Err(fault("授权已提交，但账号状态尚未恢复，请人工核对"))}
-                        Ok::<(),PluginFault>(())
+                        if settings(&after)!=current.snapshot["settings"]{return Err(fault("授权已提交，但账号配置校验不一致，请人工核对").into())}
+                        if after["status"]=="error"||!after["hasRefreshToken"].as_bool().unwrap_or(false){return Err(fault("授权已提交，但账号状态尚未恢复，请人工核对").into())}
+                        Ok::<_,recovery::WriteError>(after)
                     }.await;
                     match result {
-                        Ok(()) => job.finish("success", "新授权已写回原账号，配置校验通过"),
-                        Err(error) => job.finish("review", &error.message),
+                        Ok(verified) => {
+                            scheduling::finish(
+                                host,
+                                job,
+                                &verified,
+                                scheduling,
+                                "新授权已写回原账号，配置校验通过",
+                            )
+                            .await
+                        }
+                        Err(error) => automation::write_error(job, error, true),
                     }
                 } else if output["event"] == "free_fallback"
                     || output["event"] == "forced_workspace"
@@ -638,37 +676,33 @@ impl Manager {
                         || (forced_free && !job.free_fallback)
                     {
                         job.finish("review", "工作区与管理员确认不一致，未写回");
+                        queue
+                            .auto_attempts
+                            .insert(job.account_id.clone(), automation::Attempt::BLOCK);
                         host::save(host, &queue, version).await?;
                         return Ok(());
                     }
                     match recovery::commit(host, &job.account_id, &current.snapshot, &output).await
                     {
-                        Ok(receipt_error) => {
+                        Ok((receipt_error, verified)) => {
                             if let Some(reason) = receipt_error {
                                 job.log(&format!("{reason}，已读回核实本次授权凭据"));
                             }
-                            if original_workspace {
-                                job.finish(
-                                    "success",
-                                    "已核对令牌中的原用户和工作区，新授权已写回原账号",
-                                );
+                            let message = if original_workspace {
+                                "已核对令牌中的原用户和工作区，新授权已写回原账号"
                             } else if forced {
-                                job.finish(
-                                    "success",
-                                    "管理员已确认，其他工作区授权已写回原账号，已停止调度",
-                                );
+                                "管理员已确认，其他工作区授权已写回原账号"
                             } else if forced_free {
-                                job.finish(
-                                    "success",
-                                    "管理员已确认，已退回同一用户的 Free 并停止调度",
-                                );
-                                job.step = "free".into();
+                                "管理员已确认，已退回同一用户的 Free"
                             } else {
-                                job.finish("success", "原工作区已失效，已切回 Free，已停止调度");
+                                "原工作区已失效，已切回 Free"
+                            };
+                            scheduling::finish(host, job, &verified, scheduling, message).await;
+                            if !original_workspace && !forced && job.status == "success" {
                                 job.step = "free".into();
                             }
                         }
-                        Err(error) => job.finish("review", &error.message),
+                        Err(error) => automation::write_error(job, error, original_workspace),
                     }
                 } else {
                     job.finish(
@@ -724,16 +758,22 @@ impl Manager {
                     .clone();
                 self.worker = Some(current);
             }
+            automation::record_failure(&mut queue, position, transient);
             let finished = &queue.jobs[position];
-            if finished.kind != "import" && finished.status == "review" {
+            if finished.kind == "logout" && finished.step == "logged_out" {
                 queue
                     .auto_attempts
-                    .insert(finished.account_id.clone(), automation::BLOCKED);
+                    .insert(finished.account_id.clone(), automation::Attempt::LOGGED_OUT);
+            } else if finished.kind != "import" && finished.status == "review" {
+                queue
+                    .auto_attempts
+                    .insert(finished.account_id.clone(), automation::Attempt::BLOCK);
             }
             if matches!(finished.kind.as_str(), "" | "reauth") && finished.status == "success" {
-                queue
-                    .auto_attempts
-                    .insert(finished.account_id.clone(), now());
+                queue.auto_attempts.insert(
+                    finished.account_id.clone(),
+                    automation::Attempt::Stamp(now()),
+                );
             }
             if finished.kind == "import" {
                 let (mut latest, revision) = host::load(host).await?;
@@ -771,7 +811,7 @@ impl Manager {
             if job.kind == "logout" {
                 queue
                     .auto_attempts
-                    .insert(job.account_id.clone(), automation::BLOCKED);
+                    .insert(job.account_id.clone(), automation::Attempt::BLOCK);
             }
             // 凭据发送前先持久化意图，中断任务不自动恢复
             host::save(host, &queue, version).await?;
@@ -797,11 +837,16 @@ impl Manager {
                     return Err(fault("原账号用户身份不完整，无法验证所选工作区"));
                 }
                 if job.automatic && (!queue.automation.enabled || !queue.automation.matches(&a)) { return Err(fault("账号已不符合自动授权条件，已跳过")) }
-                let proxy=proxy(host,&a).await?;
+                if job.automatic && queue.auto_attempts.get(&job.account_id).is_some_and(automation::Attempt::revision_retry)
+                    && a["status"] != "error"
+                {
+                    return Err(fault("账号已不再异常，跳过凭据版本冲突重试"));
+                }
+                let proxy=proxies::account_route(&a)?;
                 let start=admin(host,"POST","/api/admin/accounts/oauth/start",Some(json!({"provider":"openai","name":a["name"],"accountId":a["id"]}))).await?;
                 let flow=start["flowId"].as_str().ok_or_else(||fault("RS 授权流程无效"))?.to_owned();
-                let input=json!({"mode":"reauth","emailCodePolicy":queue.email_code_policy,"notes":a["notes"],"email":a["email"],"proxy":proxy,"authorizationUrl":start["authorizationUrl"],"accountId":a["accountId"],"userId":a["userId"],"forceWorkspaceId":job.force_workspace_id,"forceFree":job.free_fallback,"detectWorkspaces":job.kind == "workspace","requireOriginalWorkspace":job.selection_original_workspace_id.is_some() && job.force_workspace_id.is_none()});
-                self.runtime.start(input,flow,json!({"settings":settings(&a),"credentialRevision":a["_credentialRevision"]}),job.request_id.clone()).await
+                let input=json!({"mode":"reauth","emailCodePolicy":queue.email_code_policy,"notes":a["notes"],"email":a["email"],"authorizationUrl":start["authorizationUrl"],"accountId":a["accountId"],"userId":a["userId"],"forceWorkspaceId":job.force_workspace_id,"forceFree":job.free_fallback,"detectWorkspaces":job.kind == "workspace","requireOriginalWorkspace":job.selection_original_workspace_id.is_some() && job.force_workspace_id.is_none()});
+                self.runtime.start(input,proxy,flow,json!({"settings":settings(&a),"credentialRevision":a["_credentialRevision"],"scheduling":queue.scheduling}),job.request_id.clone()).await
             }.await;
             match result {
                 Ok(worker) => self.worker = Some(worker),
@@ -848,9 +893,17 @@ async fn handle(
             "api/email-settings" => email_change::settings(&call.host, None).await,
             "api/jobs" => {
                 let queue = host::load(&call.host).await?.0;
-                Ok(
-                    json!({"jobs":queue.jobs,"enabled":queue.enabled,"automation":queue.automation,"emailCodePolicy":queue.email_code_policy}),
-                )
+                let blocked: Vec<_> = queue
+                    .auto_attempts
+                    .iter()
+                    .filter(|(_, attempt)| attempt.blocked(&queue.automation))
+                    .map(|(id, _)| id)
+                    .collect();
+                let mut response = queue.config_response();
+                response["jobs"] = json!(queue.jobs);
+                response["blockedAccountIds"] = json!(blocked);
+                manager.attach_sms_feedback(&mut response["jobs"])?;
+                Ok(response)
             }
             _ => Err(fault("路由不存在")),
         };
@@ -872,7 +925,7 @@ async fn handle(
     ]
     .contains(&call.request.path.as_str())
     {
-        email_change::tick(manager, &call.host).await?;
+        email_change::tick(manager, &call.host, false).await?;
         return email_change::action(manager, &call.host, &call.request.path, &call.payload).await;
     }
     if manager.email_change.is_some()
@@ -906,6 +959,7 @@ async fn handle(
         let request: Config =
             serde_json::from_slice(&call.payload).map_err(|_| fault("插件开关参数无效"))?;
         let (mut queue, version) = host::load(&call.host).await?;
+        queue.scheduling.update(&request);
         if let Some(config) = request.automation {
             config.validate()?;
             queue.automation = config;
@@ -919,6 +973,7 @@ async fn handle(
         if let Some(policy) = request.email_code_policy {
             queue.email_code_policy = policy;
         }
+
         queue.enabled = request.enabled;
         if !queue.enabled {
             email_change::cancel(manager, &call.host).await?;
@@ -933,36 +988,30 @@ async fn handle(
             manager.worker.take();
             manager.imports.clear();
         }
-        return Ok(
-            json!({"enabled":queue.enabled,"automation":queue.automation,"emailCodePolicy":queue.email_code_policy}),
-        );
+        return Ok(queue.config_response());
     }
     let (mut queue, version) = host::load(&call.host).await?;
     match call.request.path.as_str() {
         "api/reauth-email-code" => {
             let request: ReauthEmailCode =
                 serde_json::from_slice(&call.payload).map_err(|_| fault("验证码请求格式无效"))?;
-            if request.code.len() != 6 || !request.code.bytes().all(|c| c.is_ascii_digit()) {
-                return Err(fault("请输入六位邮箱验证码"));
-            }
-            if !queue.enabled
-                || !queue.jobs.iter().any(|job| {
-                    job.request_id == request.request_id
-                        && job.kind == "reauth"
-                        && job.status == "running"
-                })
-            {
-                return Err(fault("授权会话已结束"));
-            }
-            let worker = manager
-                .worker
-                .as_mut()
-                .filter(|worker| {
-                    worker.request_id == request.request_id
-                        && now().saturating_sub(worker.started) <= JOB_TIMEOUT_MS
-                })
-                .ok_or_else(|| fault("授权会话已结束"))?;
-            worker.submit_reauth_email_code(&request.code).await?;
+            manager
+                .login_worker(&queue, &request.request_id, "reauth")?
+                .submit_login_input(worker::LoginInput::EmailCode(request.code))
+                .await?;
+            return Ok(json!({"ok":true}));
+        }
+        "api/import-phone" => {
+            let request: ImportPhone =
+                serde_json::from_slice(&call.payload).map_err(|_| fault("手机验证请求格式无效"))?;
+            let input = match request.action {
+                PhoneAction::Send => worker::LoginInput::Phone(request.value, request.attempt),
+                PhoneAction::Verify => worker::LoginInput::SmsCode(request.value),
+            };
+            manager
+                .login_worker(&queue, &request.request_id, "import")?
+                .submit_login_input(input)
+                .await?;
             return Ok(json!({"ok":true}));
         }
         "api/import" => {
@@ -1120,7 +1169,7 @@ async fn handle(
                 job.message = "已选择重新授权原工作区".into();
             } else {
                 job.force_workspace_id = Some(request.workspace_id);
-                job.message = "管理员已确认替换工作区并停止调度".into();
+                job.message = "管理员已确认替换工作区，写回前将停止调度".into();
             }
             queue.jobs.push(job);
         }
@@ -1168,7 +1217,7 @@ async fn handle(
                 account_id: source.account_id,
                 status: "queued".into(),
                 step: "queued".into(),
-                message: "管理员已确认退回同一用户 Free 并停止调度".into(),
+                message: "管理员已确认退回同一用户 Free，写回前将停止调度".into(),
                 started_at: None,
                 finished_at: None,
                 workspace_choices: vec![],
@@ -1228,6 +1277,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = Arc::new(Mutex::new(Manager {
         runtime: worker::Runtime::new(),
         worker: None,
+        last_sms_failure: None,
         recovered: false,
         imports: Default::default(),
         email_change: None,
@@ -1281,51 +1331,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proxy_export_without_local_id_checks_identity_and_endpoint() {
-        let expected = json!({"id":"acct_local","accountId":"workspace","userId":"u",
-            "email":"a@example.com","outboundProxyEndpoint":"socks5://localhost:1080"});
-        let url = "socks5://fixture:pass@localhost:1080";
-        let row = json!({"accountId":"workspace","userId":"u","email":"A@example.com",
-            "authenticationKind":"oauth","outboundProxyUrl":url});
-        let data = json!({"documents":[{"provider":"openai","accounts":[row]}]});
-        assert_eq!(proxy_from_export(&data, &expected).unwrap(), url);
-        for field in ["accountId", "userId", "email", "id", "outboundProxyUrl"] {
-            let mut bad = data.clone();
-            bad["documents"][0]["accounts"][0][field] = json!("socks5://other:1080");
-            assert!(proxy_from_export(&bad, &expected).is_err());
-        }
-        assert!(!export_matches(&json!({}), &json!({"id":"acct_local"})));
-    }
-
-    #[test]
-    fn proxy_export_supports_flat_and_nested_accounts() {
-        let url = "socks5://fixture:pass@127.0.0.1:1080";
-        let accounts = json!([{"id":"a", "outboundProxyUrl":url}]);
-        for doc in [
-            json!({"provider":"openai", "accounts":accounts}),
-            json!({"provider":"openai", "document":{"accounts":accounts}}),
-        ] {
-            let data = json!({"documents":[doc]});
-            assert_eq!(proxy_from_export(&data, &json!({"id":"a","outboundProxyEndpoint":"socks5://127.0.0.1:1080"})).unwrap(), url);
-            assert!(proxy_from_export(&data, &json!({"id":"b","outboundProxyEndpoint":"socks5://127.0.0.1:1080"})).is_err());
-        }
-    }
-
-    #[test]
-    fn proxy_export_rejects_ambiguous_or_invalid_data() {
-        let a = json!({"id":"a", "outboundProxyUrl":"http://127.0.0.1:8080"});
-        for doc in [
-            json!({"provider":"other", "accounts":[a]}),
-            json!({"provider":"openai", "accounts":[a, a]}),
-            json!({"provider":"openai", "accounts":[a], "document":{"accounts":[a]}}),
-            json!({"provider":"openai", "document":{}}),
-            json!({"provider":"openai", "accounts":[{"id":"a"}]}),
-        ] {
-            assert!(proxy_from_export(&json!({"documents":[doc]}), &json!({"id":"a","outboundProxyEndpoint":"http://127.0.0.1:8080"})).is_err());
-        }
-    }
-
-    #[test]
     fn idle_check_distinguishes_active_requests_from_unknown_capacity() {
         assert!(require_idle(&json!({"capacity":{"usedSlots":0}})).is_ok());
         for used in [1, 20, u64::MAX] {
@@ -1376,6 +1381,7 @@ mod tests {
     fn legacy_queue_remains_enabled_and_saved_switch_is_preserved() {
         let legacy: Queue = serde_json::from_value(json!({"jobs":[]})).unwrap();
         assert!(legacy.enabled);
+        assert!(!legacy.scheduling.enable_after_reauth);
         let disabled: Queue = serde_json::from_value(json!({"jobs":[],"enabled":false})).unwrap();
         assert!(!disabled.enabled);
         assert!(

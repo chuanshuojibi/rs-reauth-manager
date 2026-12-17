@@ -2,7 +2,7 @@
 use crate::{
     Job, detail,
     host::{admin, fault},
-    proxy, require_idle, settings,
+    proxies, require_idle, settings,
     worker::{Runtime, Worker},
 };
 use gateway_plugin_sdk::{PluginFault, call::host::AuthCredential, client::HostClient};
@@ -17,7 +17,7 @@ pub async fn start(
     let id = &job.account_id;
     let original = detail(host, id).await?;
     require_idle(&original)?;
-    let proxy = proxy(host, &original).await?;
+    let proxy = proxies::account_route(&original)?;
     let reply = host
         .call(
             "host.auth.get",
@@ -78,7 +78,7 @@ pub async fn start(
         })
         .map(|c| json!({"name":c["name"],"value":c["value"]}))
         .collect();
-    let input = json!({"mode":"logout","email":original["email"],"proxy":proxy,"accessToken":token,"accountId":upstream,"cookies":cookies});
+    let input = json!({"mode":"logout","email":original["email"],"accessToken":token,"accountId":upstream,"cookies":cookies});
     if serde_json::to_vec(&input)
         .map_err(|_| fault("退出登录参数无效"))?
         .len()
@@ -117,6 +117,7 @@ pub async fn start(
         runtime
             .start(
                 input,
+                proxy,
                 String::new(),
                 json!({"settings":expected,"credentialRevision":original["_credentialRevision"]}),
                 job.request_id.clone(),

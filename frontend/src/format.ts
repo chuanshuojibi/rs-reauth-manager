@@ -26,7 +26,7 @@ export function progress(job?: Job) {
   if (job?.kind === 'logout') return ({ queued: '等待退出', preparing: '核对账号', logout: '退出中', logged_out: '已退出', success: '已退出', failed: '退出失败', review: '需要核对', interrupted: '已中断', cancelled: '已取消' } as Record<string, string>)[job.step] || '退出中'
   if (job?.step === 'workspace_detected') return '已检测工作区'
   if (job?.kind === 'workspace' && job.status === 'failed') return '检测工作区失败'
-  return !job ? '未执行' : ({ queued: '等待处理', preparing: '核对资料', session: '建立会话', login: '协议登录', mfa: '验证 2FA', reauth_email_code: '等待邮箱验证码', reauth_email_verifying: '验证邮箱验证码', saving: '写回授权', success: '已写回', free: '登录成功', failed: '登录失败', workspace: '工作区不匹配', review: '需要核对', interrupted: '已中断', cancelled: '已取消' } as Record<string, string>)[job.step] || '登录中'
+  return !job ? '未执行' : ({ queued: '等待处理', preparing: '核对资料', session: '建立会话', login: '协议登录', mfa: '验证 2FA', import_phone: '等待填写手机号', import_sms_sending: '正在发送短信', import_sms_code: '等待短信验证码', import_sms_verifying: '正在验证短信验证码', reauth_email_code: '等待邮箱验证码', reauth_email_verifying: '验证邮箱验证码', saving: '写回授权', revision_conflict: '凭据版本冲突', success: '已写回', free: '登录成功', failed: '登录失败', workspace: '工作区不匹配', review: '需要核对', interrupted: '已中断', cancelled: '已取消' } as Record<string, string>)[job.step] || '登录中'
 }
 
 export type Tone = 'default' | 'primary' | 'success' | 'info' | 'warning' | 'danger'

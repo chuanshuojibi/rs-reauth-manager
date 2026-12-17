@@ -1,4 +1,6 @@
 """Exercise the unmodified upstream OAuth implementation with an offline HTTP transport."""
+import base64
+import io
 import json
 import socket
 import sys
@@ -52,6 +54,38 @@ class OfflineSession:
 
 
 class VendorContractTests(unittest.TestCase):
+    def test_managed_import_uses_the_host_for_authorization_without_local_http(self):
+        from managed_http import encode
+        messages = []
+        data = {"mode": "import", "email": EMAIL, "notes": f"{EMAIL}----fixture-password----{SECRET}",
+                "proxy": "cpr", "accountId": "", "authorizationUrl": desktop_url()}
+        callback = "http://127.0.0.1:1455/auth/callback?state=fixture&code=fixture-code"
+        cookie = "oai-client-auth-session=" + encode('{"workspace_id":"fixture-workspace"}') + "; Path=/; Secure"
+        reply = json.dumps({"status": 302, "headers": [["Location", encode(callback)], ["Set-Cookie", encode(cookie)]], "body": ""})
+        with patch.object(runner, "emit", side_effect=lambda event, **kw: messages.append((event, kw))), \
+                patch.object(sys, "stdin", io.StringIO(reply + "\n")), \
+                patch.object(socket, "create_connection", side_effect=AssertionError("Network forbidden")):
+            runner.run(data)
+        self.assertEqual(messages[-1][0], "complete")
+        requests = [item["request"] for event, item in messages if event == "proxy_http"]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["url"], URL)
+        headers = {name.lower(): base64.b64decode(value) for name, value in requests[0]["headers"]}
+        self.assertIn(b"oai-did=", headers["cookie"])
+        self.assertNotIn("proxy-authorization", headers)
+
+    def test_managed_session_rejects_external_redirects_without_direct_fallback(self):
+        from managed_http import HostSession, encode
+        events = []
+        reply = json.dumps({"status": 302, "headers": [["Location", encode("https://other.example/")]], "body": ""})
+        with HostSession(lambda event, **kw: events.append(event)) as session, \
+                patch.object(sys, "stdin", io.StringIO(reply + "\n")), \
+                patch.object(socket, "create_connection", side_effect=AssertionError("Network forbidden")):
+            self.assertFalse(session.trust_env)
+            with self.assertRaisesRegex(ValueError, "authorization"):
+                session.get("https://chatgpt.com/")
+            self.assertEqual(events, ["proxy_http"])
+
     def phone_flow(self, *, continuation='callback', mfa=True, state='fixture', workspace=None, workspace_id=''):
         messages, requests, sessions = [], [], []
         data = {'mode': 'import', 'notes': f'{EMAIL}----fixture-password----{SECRET}', 'email': EMAIL, 'proxy': '', 'authorizationUrl': desktop_url(), 'accountId': workspace_id}

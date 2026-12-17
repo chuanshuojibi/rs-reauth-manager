@@ -96,12 +96,26 @@ try {
   assert.equal(registration.resources.length, 3)
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/email-begin'))
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/email-code'))
+  assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/import-phone'))
   assert.ok(!registration.resources.some(resource => resource.path.includes('runtime')))
   const configCall = (method, path, body) => call('management.handle', { method, path, query: '', content_type: body ? 'application/json' : null, headers: [] }, body ? Buffer.from(JSON.stringify(body)) : Buffer.alloc(0), 'management')
   assert.equal(JSON.parse((await configCall('GET', 'api/jobs')).payload).emailCodePolicy, 'wait')
   assert.equal((await configCall('POST', 'api/config', { enabled: true, emailCodePolicy: 'invalid' })).result.status, 400)
   stateRecords.set('queue', { value: { jobs: [], enabled: true }, version: 1, schema_version: 1 })
   assert.equal(JSON.parse((await configCall('GET', 'api/jobs')).payload).emailCodePolicy, 'wait')
+  const legacy = JSON.parse((await configCall('GET', 'api/jobs')).payload).automation
+  delete legacy.cooldownMinutes
+  delete legacy.retryCount
+  stateRecords.get('queue').value.automation = { ...legacy, cooldownHours: 2 }
+  const migrated = JSON.parse((await configCall('GET', 'api/jobs')).payload).automation
+  assert.equal(migrated.cooldownMinutes, 120)
+  assert.equal(migrated.retryCount, 0)
+  const automation = { ...migrated, cooldownMinutes: 1, retryCount: 2 }
+  for (const invalid of [{ cooldownMinutes: 0 }, { cooldownMinutes: 10081 }, { retryCount: 4 }]) {
+    assert.equal((await configCall('POST', 'api/config', { enabled: true, automation: { ...automation, ...invalid } })).result.status, 400)
+  }
+  assert.equal((await configCall('POST', 'api/config', { enabled: true, automation })).result.status, 200)
+  assert.deepEqual(stateRecords.get('queue').value.automation, automation)
   for (const policy of ['stop', 'wait', 'stop']) {
     const saved = await configCall('POST', 'api/config', { enabled: true, emailCodePolicy: policy })
     assert.equal(saved.result.status, 200, saved.payload.toString())
@@ -112,6 +126,17 @@ try {
   await configCall('POST', 'api/config', { enabled: false })
   assert.equal(JSON.parse((await configCall('GET', 'api/jobs')).payload).emailCodePolicy, 'stop')
   await configCall('POST', 'api/config', { enabled: true, emailCodePolicy: 'wait' })
+  const schedulingKeys = ['enableAfterReauth', 'enableAfterLogoutReauth', 'enableAfterReviewReauth', 'enableAfterFreeFallback', 'enableAfterWorkspaceChange']
+  const readScheduling = async () => {
+    const data = JSON.parse((await configCall('GET', 'api/jobs')).payload)
+    return schedulingKeys.map(key => data[key])
+  }
+  assert.deepEqual(await readScheduling(), schedulingKeys.map(() => false))
+  for (const active of [...schedulingKeys, null]) {
+    const flags = Object.fromEntries(schedulingKeys.map(key => [key, key === active]))
+    assert.equal((await configCall('POST', 'api/config', { enabled: true, ...flags })).result.status, 200)
+    assert.deepEqual(await readScheduling(), Object.values(flags))
+  }
   const probe = () => call('management.handle', { method: 'POST', path: 'api/runtime-check', query: '', content_type: 'application/json', headers: [] }, Buffer.from('{}'), 'management')
   const first = await probe()
   assert.equal(first.result.status, 200, first.payload.toString())

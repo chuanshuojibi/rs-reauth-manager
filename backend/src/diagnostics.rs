@@ -106,7 +106,10 @@ pub fn message(output: &Value, fallback: &str) -> String {
         "mfa_verify" => "提交 2FA 动态码",
         "email_send" => "发送邮箱验证码",
         "email_verify" => "邮箱验证码验证",
+        "managed_proxy" => "CPR 代理",
         "phone" => "手机验证",
+        "phone_send" => "发送短信验证码",
+        "phone_verify" => "提交短信验证码",
         "workspace" => "选择工作区",
         "organization" => "选择组织",
         "consent" => "授权确认",
@@ -138,7 +141,12 @@ pub fn message(output: &Value, fallback: &str) -> String {
         "email_code_required" => "上游要求邮箱验证码，当前任务不支持人工补码续跑",
         "email_code_rejected" => "上游拒绝邮箱验证码",
         "email_verification_failed" => "邮箱验证流程未完成",
+        "managed_proxy_failed" => "代理配置已变化或请求失败，未改用直连，请核对代理和任务结果",
         "phone_required" => "上游要求添加手机号或手机验证，当前任务不支持短信验证，未取得授权回调",
+        "phone_challenge_invalid" => "手机验证页面异常或重复出现，已停止导入",
+        "phone_send_failed" => "未能确认短信已发送，请核对手机号和区号，未自动重发",
+        "phone_verify_failed" => "手机验证未完成，请核对验证码是否正确或已过期",
+        "phone_forbidden" => "上游拒绝了手机验证请求，可能需要在官方登录页面完成安全验证",
         "session_login_required" => {
             "继续授权时上游再次要求登录或 2FA，已停止，不重复提交密码或动态码"
         }

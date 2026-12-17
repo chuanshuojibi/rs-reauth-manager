@@ -1,8 +1,8 @@
 //! 私有协议运行包与有界子进程管道
 
-use crate::host::fault;
-use gateway_plugin_sdk::PluginFault;
-use serde_json::Value;
+use crate::{host::fault, proxies::Route};
+use gateway_plugin_sdk::{PluginFault, client::HostClient};
+use serde_json::{Value, json};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
@@ -16,12 +16,17 @@ use tokio::{
 
 #[derive(Default)]
 pub struct Output {
+    proxy_request: Option<Value>,
+    pub phone_attempt: u32,
+    pub sms_error: Option<String>,
     pub step: String,
     pub result: Option<Value>,
     pub logs: Vec<crate::diagnostics::LogEntry>,
     pub closed: bool,
 }
 pub struct Worker {
+    managed: Option<(String, u64)>,
+    forwarding: bool,
     pub child: Child,
     pub input: Option<tokio::process::ChildStdin>,
     pub output: Arc<Mutex<Output>>,
@@ -30,27 +35,159 @@ pub struct Worker {
     pub snapshot: Value,
     pub request_id: String,
 }
+pub enum LoginInput {
+    EmailCode(String),
+    Phone(String, u32),
+    SmsCode(String),
+}
+
+pub fn sms_feedback(value: &Value) -> Option<String> {
+    let text = value["smsError"].as_str()?;
+    (text.starts_with("HTTP ")
+        && text.chars().count() <= 400
+        && !text.chars().any(char::is_control)
+        && !text.contains(['<', '>', '{', '}', '@'])
+        && !text.contains("://")
+        && !text
+            .as_bytes()
+            .windows(6)
+            .any(|w| w.iter().all(u8::is_ascii_digit)))
+    .then(|| text.to_owned())
+}
+
 impl Worker {
-    pub async fn submit_reauth_email_code(&mut self, code: &str) -> Result<(), PluginFault> {
-        let mut command = serde_json::to_vec(&serde_json::json!({"code": code}))
-            .map_err(|_| fault("验证码编码失败"))?;
+    // HostClient 只在当前宿主调用内有效，不能交给跨调用的 stdout 读取协程
+    pub async fn forward_requests(
+        &mut self,
+        host: &HostClient,
+        lifetime_ms: u64,
+    ) -> Result<(), PluginFault> {
+        let Some((id, revision)) = &self.managed else {
+            return Ok(());
+        };
+        // 上次宿主调用若在转发中取消，无法确认请求是否已发送
+        if self.forwarding {
+            return self.stop_proxy();
+        }
+        let start = tokio::time::Instant::now();
+        for _ in 0..6 {
+            let remaining =
+                lifetime_ms.saturating_sub(crate::host::now().saturating_sub(self.started));
+            if remaining == 0 || start.elapsed().as_secs() >= 2 {
+                break;
+            }
+            let Some(request) = self
+                .output
+                .lock()
+                .map_err(|_| fault("协议进度读取失败"))?
+                .proxy_request
+                .take()
+            else {
+                break;
+            };
+            self.forwarding = true;
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_millis(remaining.min(30_000)),
+                async {
+                    let bytes = crate::proxy_http::exchange(host, id, *revision, request).await?;
+                    self.input.as_mut()?.write_all(&bytes).await.ok()
+                },
+            )
+            .await;
+            self.forwarding = false;
+            if !matches!(reply, Ok(Some(()))) {
+                return self.stop_proxy();
+            }
+            // 快速连续的跳转可在同一轮处理，输入验证码时立即让出
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    fn stop_proxy(&mut self) -> Result<(), PluginFault> {
+        let _ = self.child.start_kill();
+        self.output
+            .lock()
+            .map_err(|_| fault("协议进度读取失败"))?
+            .result = Some(json!({
+            "event":"error", "code":"proxy",
+            "diagnostic":{"stage":"managed_proxy","reason":"managed_proxy_failed"}
+        }));
+        Ok(())
+    }
+
+    pub async fn submit_login_input(&mut self, value: LoginInput) -> Result<(), PluginFault> {
+        let valid_code = |code: &str| code.len() == 6 && code.bytes().all(|c| c.is_ascii_digit());
+        let attempt = match &value {
+            LoginInput::Phone(_, attempt) => Some(*attempt),
+            _ => None,
+        };
+        let (expected, next, message, payload) = match value {
+            LoginInput::Phone(phone, _) => {
+                if !phone.strip_prefix('+').is_some_and(|digits| {
+                    (8..=15).contains(&digits.len())
+                        && !digits.starts_with('0')
+                        && digits.bytes().all(|c| c.is_ascii_digit())
+                }) {
+                    return Err(fault(
+                        "请输入带国家或地区代码的手机号，以 + 开头，包含 8 至 15 位数字",
+                    ));
+                }
+                (
+                    "import_phone",
+                    "import_sms_sending",
+                    "正在请求短信验证码",
+                    json!({"phone":phone}),
+                )
+            }
+            LoginInput::SmsCode(code) => {
+                if !valid_code(&code) {
+                    return Err(fault("请输入六位短信验证码"));
+                }
+                (
+                    "import_sms_code",
+                    "import_sms_verifying",
+                    "已提交短信验证码，继续本次导入",
+                    json!({"code":code}),
+                )
+            }
+            LoginInput::EmailCode(code) => {
+                if !valid_code(&code) {
+                    return Err(fault("请输入六位邮箱验证码"));
+                }
+                (
+                    "reauth_email_code",
+                    "reauth_email_verifying",
+                    "已提交邮箱验证码，继续本次授权",
+                    json!({"code":code}),
+                )
+            }
+        };
+        let mut command = serde_json::to_vec(&payload).map_err(|_| fault("验证信息编码失败"))?;
         command.push(b'\n');
         let mut input = {
             let mut output = self.output.lock().map_err(|_| fault("协议进度读取失败"))?;
-            if output.closed || output.result.is_some() || output.step != "reauth_email_code" {
-                return Err(fault("当前任务未等待邮箱验证码"));
+            if output.closed
+                || output.result.is_some()
+                || output.step != expected
+                || attempt.is_some_and(|attempt| attempt != output.phone_attempt)
+            {
+                return Err(fault("当前验证步骤已变更，请查看任务进度"));
             }
             let input = self.input.take().ok_or_else(|| fault("授权会话不可用"))?;
-            output.step = "reauth_email_verifying".into();
-            output.logs.push(crate::diagnostics::lifecycle(
-                "已提交邮箱验证码，继续本次授权",
-            ));
+            output.sms_error = None;
+            output.step = next.into();
+            output.logs.push(crate::diagnostics::lifecycle(message));
             input
         };
         input
             .write_all(&command)
             .await
-            .map_err(|_| fault("验证码未能送达授权进程，请查看任务结果"))
+            .map_err(|_| fault("验证信息未能送达授权进程，请查看任务结果"))?;
+        if self.managed.is_some() || expected == "import_phone" {
+            self.input = Some(input);
+        }
+        Ok(())
     }
 }
 impl Drop for Worker {
@@ -214,7 +351,8 @@ impl Runtime {
     }
     pub async fn start(
         &mut self,
-        input: Value,
+        mut input: Value,
+        route: Route,
         flow: String,
         snapshot: Value,
         request_id: String,
@@ -230,6 +368,16 @@ impl Runtime {
             .map_err(|_| fault("协议进程启动失败"))?;
         let stdout = child.stdout.take().ok_or_else(|| fault("协议通道不可用"))?;
         let mut stdin = child.stdin.take().ok_or_else(|| fault("协议通道不可用"))?;
+        let managed = match route {
+            Route::Local(address) => {
+                input["proxy"] = Value::String(address);
+                None
+            }
+            Route::Cpr { id, revision } => {
+                input["proxy"] = json!("cpr");
+                Some((id, revision))
+            }
+        };
         let bytes = serde_json::to_vec(&input).map_err(|_| fault("协议请求无效"))?;
         stdin
             .write_all(&bytes)
@@ -239,7 +387,11 @@ impl Runtime {
             .write_all(b"\n")
             .await
             .map_err(|_| fault("协议进程不可用"))?;
-        let interactive = matches!(input["mode"].as_str(), Some("change_email" | "reauth"));
+        let interactive = managed.is_some()
+            || matches!(
+                input["mode"].as_str(),
+                Some("change_email" | "reauth" | "import")
+            );
         let input = if interactive {
             Some(stdin)
         } else {
@@ -251,20 +403,42 @@ impl Runtime {
         };
         let output = Arc::new(Mutex::new(Output::default()));
         let target = Arc::clone(&output);
+        let allow_proxy = managed.is_some();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout.take(131072));
+            let mut reader = BufReader::new(stdout);
+            let mut event_bytes = 0;
+            let mut requests = 0;
             let mut line = String::new();
             loop {
                 line.clear();
-                if !matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
+                if !matches!(
+                    (&mut reader).take(262145).read_line(&mut line).await,
+                    Ok(1..=262144)
+                ) || !line.ends_with('\n')
+                {
                     break;
                 }
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
                     break;
                 };
                 let Ok(mut data) = target.lock() else {
                     break;
                 };
+                if value["event"] == "proxy_http" {
+                    requests += 1;
+                    if !allow_proxy || requests > 80 || data.proxy_request.is_some() {
+                        break;
+                    }
+                    let Some(request) = value.get_mut("request") else {
+                        break;
+                    };
+                    data.proxy_request = Some(request.take());
+                    continue;
+                }
+                event_bytes += line.len();
+                if event_bytes > 131072 {
+                    break;
+                }
                 match value["event"].as_str() {
                     Some("diagnostic") => {
                         if data.logs.len() < 96
@@ -274,11 +448,18 @@ impl Runtime {
                         }
                     }
                     Some("step") => {
+                        if value["step"] == "import_phone" && data.step == "import_sms_sending" {
+                            data.phone_attempt += 1;
+                            data.sms_error =
+                                Some(sms_feedback(&value).unwrap_or_else(|| "短信发送失败".into()));
+                        }
                         data.step = match value["step"].as_str() {
                             Some("session") => "session",
                             Some("login") => "login",
                             Some("mfa") => "mfa",
                             Some("reauth_email_code") => "reauth_email_code",
+                            Some("import_phone") => "import_phone",
+                            Some("import_sms_code") => "import_sms_code",
                             Some("logout") => "logout",
                             Some("email_code") => "email_code",
                             Some("email_begin") => "email_begin",
@@ -292,6 +473,11 @@ impl Runtime {
                                 "login" => "进入协议登录流程",
                                 "mfa" => "生成并提交 2FA 动态码",
                                 "reauth_email_code" => "等待手动输入账号邮箱收到的验证码",
+                                "import_phone" if data.phone_attempt > 0 => {
+                                    "短信发送失败，等待重新填写手机号"
+                                }
+                                "import_phone" => "等待填写手机号并发送短信验证码",
+                                "import_sms_code" => "短信已发送，等待填写六位验证码",
                                 "logout" => "使用现有授权发送退出请求",
                                 "email_begin" => "开始发送新邮箱换绑验证码",
                                 "email_code" => "等待手动输入新邮箱换绑验证码",
@@ -313,10 +499,16 @@ impl Runtime {
                 }
             }
             if let Ok(mut data) = target.lock() {
+                if allow_proxy && data.result.is_none() {
+                    data.proxy_request = None;
+                    data.result = Some(json!({"event":"error","code":"protocol"}));
+                }
                 data.closed = true;
             }
         });
         Ok(Worker {
+            managed,
+            forwarding: false,
             child,
             input,
             output,

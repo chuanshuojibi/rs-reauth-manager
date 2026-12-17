@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-from diagnostics import describe_failure, stage_for_url, transport_reason
+from diagnostics import describe_failure, sms_send_failure, stage_for_url, transport_reason
 from consent import workspace_ids
 
 
@@ -20,13 +20,17 @@ def emit(event, **fields):
     sys.__stdout__.flush()
 
 
-def read_code(emit, step):
-    emit("step", step=step)
+def read_input(emit, step, field, pattern, **feedback):
+    emit("step", step=step, **feedback)
     command = json.loads(sys.stdin.readline(1024))
-    code = command.get("code", "") if isinstance(command, dict) else ""
-    if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code):
+    value = command.get(field, "") if isinstance(command, dict) else ""
+    if not isinstance(value, str) or not re.fullmatch(pattern, value):
         raise ValueError("credentials")
-    return code
+    return value
+
+
+def read_code(emit, step):
+    return read_input(emit, step, "code", r"[0-9]{6}")
 
 
 def parse_notes(notes, email):
@@ -95,10 +99,11 @@ def run(data):
     authorize_url, state, redirect = authorization(data["authorizationUrl"])
     proxy = data.get("proxy")
     importing = data.get("mode") == "import"
+    manual_phone = importing and data.get("manualPhone") is True
     if not isinstance(proxy, str):
         raise ValueError("proxy")
     parsed_proxy = urlsplit(proxy)
-    if proxy and (parsed_proxy.scheme not in {"http", "https", "socks5", "socks5h"} or not parsed_proxy.hostname):
+    if proxy and proxy != "cpr" and (parsed_proxy.scheme not in {"http", "https", "socks5", "socks5h"} or not parsed_proxy.hostname):
         raise ValueError("proxy")
     from vendor.lib.chatgpt_client import ChatGPTClient
     from vendor.lib.oauth_client import OAuthClient
@@ -131,6 +136,9 @@ def run(data):
         mfa_verified = False
         email_code_submitted = False
         phone_required = False
+        phone_started = False
+        phone_error = None
+        sms_error = None
         session_continuation = False
 
         def trace(self, action, **fields):
@@ -184,11 +192,72 @@ def run(data):
                 self.last_oauth_error = 'email_otp_verification_failed'
             return next_url
 
-        def _oauth_complete_add_phone_for_continue(self, *args, **kwargs):
-            # The plugin has no SMS provider; preserve the actual stopped step
-            self.phone_required = True
+        def _phone_request(self, path, payload):
+            return self._oauth_request(
+                'POST', self.oauth_issuer + '/api/accounts/' + path,
+                json=payload, allow_redirects=False, timeout=30,
+                impersonate=self.login_impersonate,
+                headers={'Accept': 'application/json', 'Content-Type': 'application/json',
+                         'Origin': self.oauth_issuer, 'Referer': self.oauth_issuer + '/',
+                         'User-Agent': self.login_user_agent, 'oai-device-id': self.login_device_id},
+            )
+
+        def _send_import_sms(self):
+            self.phone_error = 'phone_send_failed'
+            feedback = {}
+            while True:
+                phone = read_input(emit, 'import_phone', 'phone', r'\+[1-9][0-9]{7,14}', **feedback)
+                response = self._phone_request('add-phone/send', {'phone_number': phone, 'channel': 'sms'})
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                status = response.status_code
+                if status == 200 and isinstance(body, dict) and not body.get('error'):
+                    page = urlsplit(self._response_next_url(response, self.oauth_issuer))
+                    if (page.scheme == 'https' and page.netloc == 'auth.openai.com'
+                            and page.path.rstrip('/') == '/phone-verification'
+                            and self._oauth_page_type(body) == 'phone_otp_verification'):
+                        return
+                summary, retry = sms_send_failure(status, body, (phone, email, password, secret))
+                if not retry or response.headers.get('Retry-After'):
+                    self.sms_error = summary
+                    if status == 403:
+                        self.phone_error = 'phone_forbidden'
+                    raise PhoneVerificationRequired(self.phone_error)
+                # Another send requires a new command from the user in this same session.
+                feedback = {'smsError': summary}
+                self.last_oauth_error = ''
+
+        def _oauth_complete_add_phone_for_continue(self, email, device_id, user_agent, impersonate, sms_client, current_url):
             self.trace('phone_required', stage='phone')
-            raise PhoneVerificationRequired('phone_required')
+            if not manual_phone:
+                self.phone_required = True
+                raise PhoneVerificationRequired('phone_required')
+
+            # The upstream redirect loop catches exceptions, so keep a safe reason separately.
+            self.phone_error = 'phone_challenge_invalid'
+            page = urlsplit(current_url)
+            if (self.phone_started or not self.mfa_verified or page.scheme != 'https'
+                    or page.netloc != 'auth.openai.com' or page.path.rstrip('/') != '/add-phone'):
+                raise PhoneVerificationRequired(self.phone_error)
+            self.phone_started = True
+            self._send_import_sms()
+            code = read_code(emit, 'import_sms_code')
+            self.phone_error = 'phone_verify_failed'
+            response = self._phone_request('phone-otp/validate', {'code': code})
+            if response.status_code != 200:
+                if response.status_code == 403:
+                    self.phone_error = 'phone_forbidden'
+                raise PhoneVerificationRequired(self.phone_error)
+            body = response.json()
+            if not isinstance(body, dict) or body.get('error'):
+                raise PhoneVerificationRequired(self.phone_error)
+            next_url = self._response_next_url(response, self.oauth_issuer)
+            if not next_url or urlsplit(next_url).path.rstrip('/') in {'/phone-verification', '/add-phone'}:
+                raise PhoneVerificationRequired(self.phone_error)
+            self.phone_error = None
+            return next_url
 
         def _oauth_request(self, method, url, **kwargs):
             self.last_attempt = {'stage': stage_for_url(url), 'httpStatus': None}
@@ -321,14 +390,14 @@ def run(data):
             return super().get_mfa_code(*args, **kwargs)
 
     emit("step", step="session")
-    chat = ChatGPTClient(proxy=proxy or None, verbose=False, impersonate="chrome133a")
+    from managed_http import prepare_session
+    local_proxy = None if proxy == "cpr" else proxy or None
+    chat = ChatGPTClient(proxy=local_proxy, verbose=False, impersonate="chrome133a")
+    chat.session = prepare_session(chat.session, proxy, emit)
     chat.current_email = email
-    oauth = BoundOAuthClient({"oauth_phone_strategy": "sms", "sub2api_oauth_max_hops": 20, "oauth_email_otp_max_attempts": 1, "oauth_email_otp_timeout": 30, "sub2api_oauth_impersonates": "chrome133a", "sub2api_redirect_uri": urlunsplit(redirect)}, proxy=proxy or None, verbose=False)
+    oauth = BoundOAuthClient({"oauth_phone_strategy": "sms", "sub2api_oauth_max_hops": 20, "oauth_email_otp_max_attempts": 1, "oauth_email_otp_timeout": 30, "sub2api_oauth_impersonates": "chrome133a", "sub2api_redirect_uri": urlunsplit(redirect)}, proxy=local_proxy, verbose=False)
     oauth.session.close()
     oauth.session = chat.session
-    import requests
-    if isinstance(chat.session, requests.Session):
-        chat.session.mount("https://", requests.adapters.HTTPAdapter(max_retries=0))
     oauth.login_email, oauth.login_password = email, password
     oauth.login_device_id = getattr(chat, "device_id", "")
     oauth.login_user_agent, oauth.login_impersonate = chat.ua, chat.impersonate
@@ -367,9 +436,13 @@ def run(data):
                     oauth.session_continuation = False
             oauth.trace('callback_result', stage='callback', found=isinstance(result, dict) and result.get('ok') is True, stateMatched=isinstance(result, dict) and result.get('state') == expected)
             if not isinstance(result, dict) or result.get('ok') is not True:
-                if oauth.phone_required:
+                if oauth.phone_error:
+                    result = {'error': oauth.phone_error}
+                elif oauth.phone_required:
                     result = {'error': 'phone_required'}
                 oauth.failed_authorization = describe_failure(result, attempt=oauth.last_attempt)
+                if oauth.sms_error:
+                    oauth.failed_authorization['smsError'] = oauth.sms_error
             return result
 
         def fallback(personal):

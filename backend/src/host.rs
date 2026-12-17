@@ -37,8 +37,17 @@ pub async fn load(host: &HostClient) -> Result<(crate::Queue, Option<u64>), Plug
         serde_json::from_value(reply.result).map_err(|_| fault("任务状态读取失败"))?;
     match data.record {
         Some(record) => {
-            let mut queue =
-                serde_json::from_value(record.value).map_err(|_| fault("任务状态格式无效"))?;
+            let mut value = record.value;
+            if let Some(config) = value.get_mut("automation").and_then(Value::as_object_mut)
+                && let Some(hours) = config.remove("cooldownHours")
+            {
+                let hours = hours.as_u64().filter(|h| (1..=168).contains(h))
+                    .ok_or_else(|| fault("旧版冷却时间无效"))?;
+                config.entry("cooldownMinutes").or_insert(json!(hours * 60));
+            }
+            let mut queue: crate::Queue =
+                serde_json::from_value(value).map_err(|_| fault("任务状态格式无效"))?;
+            queue.automation.validate()?;
             crate::trim_log_history(&mut queue);
             Ok((queue, Some(record.version)))
         }

@@ -163,16 +163,14 @@ def run_change_email(data, emit):
     email, password, secret = parse_notes(data["notes"], data["email"])
     new_email = data["newEmail"]
     proxy = data.get("proxy")
-    if not isinstance(proxy, str) or proxy and (urlsplit(proxy).scheme not in {"http", "https", "socks5", "socks5h"} or not urlsplit(proxy).hostname):
+    if not isinstance(proxy, str) or proxy and proxy != "cpr" and (urlsplit(proxy).scheme not in {"http", "https", "socks5", "socks5h"} or not urlsplit(proxy).hostname):
         raise ValueError("proxy")
-    chat = ChatGPTClient(proxy=proxy or None, verbose=False)
+    chat = ChatGPTClient(proxy=None if proxy == "cpr" else proxy or None, verbose=False)
+    from managed_http import prepare_session
+    chat.session = prepare_session(chat.session, proxy, emit)
     stage = "login"
     trace = EmailTrace(chat.session, emit)
     try:
-        # No implicit replay of state-changing requests, including on requests fallback
-        import requests
-        if isinstance(chat.session, requests.Session):
-            chat.session.mount("https://", requests.adapters.HTTPAdapter(max_retries=0))
         session = web_login(chat, email, password, secret, emit)
         headers = {"Accept": "application/json", "Content-Type": "application/json",
                    "Origin": BASE, "Referer": BASE + "/", "oai-device-id": chat.device_id,

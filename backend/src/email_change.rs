@@ -277,7 +277,10 @@ pub async fn begin(
     }
     manager.runtime.prepare().await?;
     let (proxy, proxy_snapshot) = if request.outbound_proxy_id.is_empty() {
-        (request.proxy_url.clone(), Value::Null)
+        (
+            crate::proxies::Route::Local(request.proxy_url.clone()),
+            Value::Null,
+        )
     } else {
         crate::importing::resolve_login_proxy(host, &request.outbound_proxy_id, &request.proxy_url)
             .await?
@@ -296,7 +299,7 @@ pub async fn begin(
         )],
     });
     save(host, &records, version).await?;
-    let worker = manager.runtime.start(json!({"mode":"change_email","email":request.email,"notes":format!("{}----{}----{}",request.email,request.password,request.totp_secret),"newEmail":request.new_email,"proxy":proxy}), String::new(), Value::Null, request.request_id).await;
+    let worker = manager.runtime.start(json!({"mode":"change_email","email":request.email,"notes":format!("{}----{}----{}",request.email,request.password,request.totp_secret),"newEmail":request.new_email}), proxy, String::new(), Value::Null, request.request_id).await;
     match worker {
         Ok(worker) => {
             manager.email_change = Some(Pending {
@@ -320,7 +323,11 @@ pub async fn begin(
     }
     list(host).await
 }
-pub async fn tick(manager: &mut Manager, host: &HostClient) -> Result<(), PluginFault> {
+pub async fn tick(
+    manager: &mut Manager,
+    host: &HostClient,
+    advance: bool,
+) -> Result<(), PluginFault> {
     let Some(pending) = manager.email_change.as_mut() else {
         return Ok(());
     };
@@ -329,6 +336,9 @@ pub async fn tick(manager: &mut Manager, host: &HostClient) -> Result<(), Plugin
         .iter_mut()
         .find(|r| r.request_id == pending.worker.request_id)
         .ok_or_else(|| fault("换绑记录不存在"))?;
+    if advance && active(record) {
+        pending.worker.forward_requests(host, 900_000).await?;
+    }
     let (step, result, closed, logs) = {
         let mut data = pending
             .worker

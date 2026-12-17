@@ -7,6 +7,7 @@ import { ZTextarea } from '@codex-proxy/ui/textarea'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZDialog } from '@codex-proxy/ui/dialog'
 import Notice from './Notice.vue'
+import ProxyAuthFields from './ProxyAuthFields.vue'
 import { api } from '../api'
 import type { EmailChangeRecord, Job, ImportProxy } from '../types'
 import { requestId } from '../utilities/requestId'
@@ -14,9 +15,11 @@ import { parseImportCredentials } from '../utilities/importCredentials'
 import { displayTime, isActive } from '../format'
 import { emailWithSuffix, normalizeEmailSuffix } from '../utilities/emailSuffix'
 
+const proxyAuth = ref<InstanceType<typeof ProxyAuthFields> | null>(null)
 const props = defineProps<{ enabled: boolean; jobs: Job[] }>()
 const email = ref(''), password = ref(''), secret = ref(''), newEmail = ref(''), proxy = ref(''), code = ref('')
 const proxies = ref<ImportProxy[]>([]), proxyMode = ref(''), optionsLoaded = ref(false)
+const selectedProxy = computed(() => proxies.value.find(p => p.id === proxyMode.value))
 const proxyOptions = computed(() => [{ value: '', label: '直连' }, { value: 'manual', label: '手动输入代理' }, ...proxies.value.filter(p => p.enabled).map(p => ({ value: p.id, label: `${p.name} · ${p.endpoint}` }))])
 watch(proxyMode, () => { proxy.value = '' })
 const suffix = ref(''), settingsLoaded = ref(false), savedSuffix = ref(''), suffixMessage = ref('')
@@ -99,12 +102,15 @@ async function submit() {
     error.value = '请填写新旧邮箱、密码和 Base32 2FA 密钥，新旧邮箱不能相同'; return
   }
   if (proxyMode.value === 'manual' && !proxy.value.trim()) { error.value = '请填写手动代理地址'; return }
+  let proxyUrl: string
+  try { proxyUrl = proxyMode.value === 'manual' ? proxy.value.trim() : proxyAuth.value?.resolve() ?? '' }
+  catch (e) { error.value = (e as Error).message; return }
   busy.value = true
   try {
     // Keep the ID after a lost response so a second click cannot replay the request
     retryId ||= requestId()
-    records.value = (await api.emailBegin({ requestId: retryId, email: email.value.trim(), password: password.value, totpSecret: secret.value, newEmail: newEmail.value.trim(), proxyUrl: proxyMode.value ? proxy.value.trim() : '', outboundProxyId: proxyMode.value === 'manual' ? '' : proxyMode.value })).records
-    password.value = ''; secret.value = ''; proxy.value = ''; code.value = ''; retryId = ''
+    records.value = (await api.emailBegin({ requestId: retryId, email: email.value.trim(), password: password.value, totpSecret: secret.value, newEmail: newEmail.value.trim(), proxyUrl, outboundProxyId: proxyMode.value === 'manual' ? '' : proxyMode.value })).records
+    password.value = ''; secret.value = ''; proxy.value = ''; proxyAuth.value?.clear(); code.value = ''; retryId = ''
   } catch (e) { error.value = `${(e as Error).message}，请先刷新检查换绑记录，勿直接重新发起` }
   finally { busy.value = false }
 }
@@ -142,7 +148,7 @@ async function remove() {
   finally { busy.value = false }
 }
 onMounted(poll)
-onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; secret.value = ''; proxy.value = ''; code.value = ''; revealed.value = '' })
+onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; secret.value = ''; proxy.value = ''; proxyAuth.value?.clear(); code.value = ''; revealed.value = '' })
 </script>
 
 <template>
@@ -184,7 +190,8 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
               <label class="field-label">2FA 密钥<ZInput v-model="secret" type="password" autocomplete="new-password" placeholder="Base32 验证器密钥，非六位动态码" aria-label="换绑账号 2FA 密钥" /></label>
             </div>
             <label class="field-label">IP 代理<ZSelect v-model="proxyMode" :options="proxyOptions" :disabled="!optionsLoaded" aria-label="换绑代理选择" /><small>可选择平台中已启用的代理，整个登录与换绑会话使用同一代理</small></label>
-            <label v-if="proxyMode" class="field-label">IP 代理（可选）<ZInput v-model="proxy" type="password" autocomplete="new-password" placeholder="http://用户:密码@IP:端口 或 socks5://IP:端口" aria-label="换绑 IP 代理" /><small>手动代理须填写完整地址，平台代理留空时自动读取，认证无法读取时可补填同一地址的认证信息</small></label>
+            <label v-if="proxyMode === 'manual'" class="field-label">IP 代理<ZInput v-model="proxy" type="password" autocomplete="new-password" placeholder="http://用户:密码@IP:端口 或 socks5://IP:端口" aria-label="换绑 IP 代理" /><small>手动代理须填写完整地址</small></label>
+            <ProxyAuthFields v-if="selectedProxy?.hasAuthentication" :key="selectedProxy.id + selectedProxy.endpoint" ref="proxyAuth" :proxy="selectedProxy" />
             <Notice tone="info">换绑成功后，插件私有记录保存 新邮箱----原密码----原2FA密钥，可在右侧保存资料卡片查看并复制，确认结果不确定时保留待核对资料，密码和 2FA 密钥沿用原值</Notice>
             <p class="muted">此页面可处理尚未导入 CPR 的账户，已有 CPR 账户的备注与 OAuth 授权需在换绑后另行更新</p>
             <div class="form-actions"><ZButton type="primary" :loading="busy" :disabled="busy || !ready || !props.enabled || queueActive" @click="submit">登录并发送换绑验证码</ZButton></div>

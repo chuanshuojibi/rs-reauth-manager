@@ -5,10 +5,33 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'protocol'))
-from diagnostics import describe_failure, stage_for_url, transport_reason
+from diagnostics import describe_failure, sms_send_failure, stage_for_url, transport_reason
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_sms_feedback_is_bounded_and_structured(self):
+        for message in ["<html>private</html>", "Authorization: Bearer private", "access_token=private",
+                        "code=private", "cookie: private", "https://example.com/private", "private@example.com"]:
+            summary, retry = sms_send_failure(400, {"error": {"message": message, "code": "bad_phone"}}, ())
+            self.assertTrue(retry)
+            self.assertIn("bad_phone", summary)
+            self.assertNotIn("private", summary)
+        self.assertEqual(sms_send_failure(503, "<html>private</html>", ()), ("HTTP 503", False))
+        summary, _ = sms_send_failure(400, {"message": "test " * 200}, ())
+        self.assertLessEqual(len(summary), 320)
+        summary, _ = sms_send_failure(400, {"error": "bad_phone", "error_description": "Invalid 012345 abcdef"}, ("abcdef",))
+        self.assertEqual(summary, "HTTP 400 · bad_phone · Invalid *** ***")
+
+    def test_sms_retries_only_for_recoverable_send_errors(self):
+        for status, code, allowed in [(400, "phone_number_not_supported", True),
+                                      (200, "phone_number_in_use", True),
+                                      (500, "phone_verification_send_failed", True),
+                                      (400, "phone_verification_rate_limited", False),
+                                      (400, "too_many_requests", False),
+                                      (409, "session_expired", False), (429, "rate_limit_exceeded", False)]:
+            _, retry = sms_send_failure(status, {"error": {"code": code}}, ())
+            self.assertEqual(retry, allowed, code)
+
     def test_mfa_reasons_do_not_all_mean_wrong_secret(self):
         cases = {'mfa_totp_factor_not_available': 'mfa_factor_missing', 'mfa_totp_secret_required': 'mfa_secret_missing', 'mfa_totp_provider_invalid': 'mfa_provider_invalid', 'mfa_totp_code_unavailable': 'mfa_code_unavailable', 'mfa_totp_rejected_400': 'mfa_code_rejected', 'mfa_issue_challenge_http_403': 'mfa_issue_failed', 'mfa_primary_factor_required': 'primary_factor_required'}
         for source, expected in cases.items():

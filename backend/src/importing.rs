@@ -2,6 +2,7 @@
 use crate::{
     Job, Manager, Queue,
     host::{admin, fault, now, query},
+    proxies::Route,
     worker::{Runtime, Worker},
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
@@ -34,13 +35,23 @@ async fn catalog(host: &HostClient, path: &str) -> Result<Vec<Value>, PluginFaul
     }
     Err(fault("选项列表超过上限"))
 }
+pub(crate) async fn proxy_current(host: &HostClient, id: &str, revision: u64) -> bool {
+    catalog(host, "/api/admin/proxies")
+        .await
+        .is_ok_and(|items| {
+            items
+                .iter()
+                .any(|p| p["id"] == id && p["enabled"] == true && p["revision"] == revision)
+        })
+}
+
 pub async fn options(host: &HostClient) -> Result<Value, PluginFault> {
     let groups = catalog(host, "/api/admin/account-groups/options")
         .await?
         .iter()
         .map(|g| json!({"id":g["id"],"name":g["name"]}))
         .collect::<Vec<_>>();
-    let proxies = catalog(host, "/api/admin/proxies").await?.iter().map(|p| json!({"id":p["id"],"name":p["name"],"endpoint":p["endpoint"],"enabled":p["enabled"],"hasAuthentication":p["hasAuthentication"],"revision":p["revision"]})).collect::<Vec<_>>();
+    let proxies = catalog(host, "/api/admin/proxies").await?.iter().map(|p| json!({"id":p["id"],"name":p["name"],"endpoint":p["endpoint"],"enabled":p["enabled"],"hasAuthentication":p["hasAuthentication"],"accountCount":p["accountCount"],"revision":p["revision"]})).collect::<Vec<_>>();
     Ok(json!({"groups":groups,"proxies":proxies}))
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -156,98 +167,43 @@ fn validate(request: &mut Import) -> Result<String, PluginFault> {
     request.settings.group_ids.dedup();
     Ok(notes)
 }
-async fn resolve_proxy(
-    host: &HostClient,
-    request: &Import,
-) -> Result<(String, Value), PluginFault> {
+async fn resolve_proxy(host: &HostClient, request: &Import) -> Result<(Route, Value), PluginFault> {
     resolve_login_proxy(host, &request.outbound_proxy_id, &request.login_proxy_url).await
 }
 pub(crate) async fn resolve_login_proxy(
     host: &HostClient,
     proxy_id: &str,
     login_url: &str,
-) -> Result<(String, Value), PluginFault> {
+) -> Result<(Route, Value), PluginFault> {
     if proxy_id.is_empty() {
         if !login_url.is_empty() {
             return Err(fault("直连模式不能指定登录代理"));
         }
-        return Ok((String::new(), Value::Null));
+        return Ok((Route::Local(String::new()), Value::Null));
     }
     let proxies = catalog(host, "/api/admin/proxies").await?;
     let p = proxies
         .iter()
         .find(|p| p["id"] == proxy_id && p["enabled"] == true)
         .ok_or_else(|| fault("所选代理不存在或已禁用"))?;
-    let mut address = p["endpoint"]
+    let endpoint = p["endpoint"]
         .as_str()
-        .ok_or_else(|| fault("代理地址无效"))?
-        .to_owned();
-    if !login_url.is_empty() {
-        address = login_url.to_owned()
-    } else if p["hasAuthentication"] == true {
-        let data = admin(
-            host,
-            "GET",
-            &query(
-                "/api/admin/proxies/accounts",
-                &[("proxyId", proxy_id), ("page", "1"), ("pageSize", "200")],
-            ),
-            None,
-        )
-        .await?;
-        let id = data["items"]
-            .as_array()
-            .and_then(|v| v.first())
-            .and_then(|v| v["id"].as_str())
-            .ok_or_else(|| fault("此认证代理尚无关联账号，请填写完整登录代理地址"))?;
-        let export = admin(
-            host,
-            "GET",
-            &query(
-                "/api/admin/accounts/export",
-                &[("accountIds", id), ("confirm", "export_sensitive_accounts")],
-            ),
-            None,
-        )
-        .await?;
-        let detail = admin(
-            host,
-            "GET",
-            &query("/api/admin/accounts/detail", &[("accountId", id)]),
-            None,
-        )
-        .await?;
-        if detail["account"]["id"] != id {
-            return Err(fault("代理关联账号不匹配"));
-        }
-        address = crate::proxy_from_export(&export, &detail["account"])?;
-    }
-    let mut parsed = url::Url::parse(&address).map_err(|_| fault("登录代理地址无效"))?;
-    if !["http", "https", "socks5", "socks5h"].contains(&parsed.scheme())
-        || parsed.host_str().is_none()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(fault("登录代理协议无效"));
-    }
-    parsed.set_username("").map_err(|_| fault("登录代理无效"))?;
-    parsed
-        .set_password(None)
-        .map_err(|_| fault("登录代理无效"))?;
-    let endpoint = url::Url::parse(p["endpoint"].as_str().unwrap_or_default())
-        .map_err(|_| fault("代理地址无效"))?;
-    if parsed != endpoint {
-        return Err(fault("登录代理与所选 CPR 代理地址不一致"));
-    }
+        .ok_or_else(|| fault("代理地址无效"))?;
+    let require_auth = p["hasAuthentication"]
+        .as_bool()
+        .ok_or_else(|| fault("无法确认所选代理认证状态"))?;
+    let route = if login_url.is_empty() {
+        Route::managed(p)?
+    } else {
+        crate::proxies::validate_url(login_url, endpoint, require_auth)?;
+        Route::Local(login_url.to_owned())
+    };
     Ok((
-        address,
+        route,
         json!({"id":p["id"],"revision":p["revision"],"endpoint":p["endpoint"]}),
     ))
 }
-async fn check_request(
-    host: &HostClient,
-    request: &Import,
-) -> Result<(String, Value), PluginFault> {
+async fn check_request(host: &HostClient, request: &Import) -> Result<(Route, Value), PluginFault> {
     let accounts = crate::rows(host).await?;
     if accounts["accounts"]
         .as_array()
@@ -281,7 +237,7 @@ async fn launch(
     host: &HostClient,
     mut request: Import,
     id: String,
-    proxy: (String, Value),
+    proxy: (Route, Value),
 ) -> Result<Worker, PluginFault> {
     let notes = validate(&mut request)?;
     let (proxy, proxy_snapshot) = proxy;
@@ -290,9 +246,9 @@ async fn launch(
         .as_str()
         .ok_or_else(|| fault("CPR 授权流程无效"))?
         .to_owned();
-    let input = json!({"mode":"import","notes":notes,"email":request.email,"proxy":proxy,"authorizationUrl":start["authorizationUrl"],"accountId":request.workspace_id});
+    let input = json!({"mode":"import","manualPhone":true,"notes":notes,"email":request.email,"authorizationUrl":start["authorizationUrl"],"accountId":request.workspace_id});
     let snapshot = json!({"email":request.email,"settings":request.settings,"transport":request.transport,"proxy":proxy_snapshot});
-    runtime.start(input, flow, snapshot, id).await
+    runtime.start(input, proxy, flow, snapshot, id).await
 }
 
 pub async fn start(

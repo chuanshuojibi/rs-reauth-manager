@@ -1,17 +1,28 @@
 export interface AccountGroup { id: string; name: string }
 export interface Account { id: string; name: string; email: string | null; enabled: boolean; planType: string | null; status: string; accessTokenExpiresAt: string | null; proxy: string | null; notesValid: boolean; groups: AccountGroup[]; workspaceId?: string | null }
-export interface Job { kind?: string; label?: string; automatic?: boolean; requestId: string; accountId: string; status: string; step: string; message: string; startedAt: number | null; finishedAt: number | null; workspaceChoices?: { id: string; name?: string }[]; forceWorkspaceId?: string | null; logs?: { at: number; message: string }[] }
+export interface Job { kind?: string; smsError?: string; phoneAttempt?: number; label?: string; automatic?: boolean; requestId: string; accountId: string; status: string; step: string; message: string; startedAt: number | null; finishedAt: number | null; workspaceChoices?: { id: string; name?: string }[]; forceWorkspaceId?: string | null; logs?: { at: number; message: string }[] }
 export interface Bridge { readonly version: 2; readonly theme: 'light' | 'dark'; request(input: { method: 'GET' | 'POST'; path: string; contentType?: string; body?: string }): Promise<{ status: number; contentType: string; body: ArrayBuffer }> }
 declare global { interface Window { codexProxyPlugin?: Bridge } }
 
 export type EmailCodePolicy = 'wait' | 'stop'
 
+export const schedulingKeys = [
+  'enableAfterReauth', 'enableAfterLogoutReauth', 'enableAfterReviewReauth',
+  'enableAfterFreeFallback', 'enableAfterWorkspaceChange',
+] as const
+export type SchedulingPolicy = Record<typeof schedulingKeys[number], boolean>
+export function schedulingPolicy(source?: SchedulingPolicy): SchedulingPolicy {
+  const policy = {} as SchedulingPolicy
+  for (const key of schedulingKeys) policy[key] = source?.[key] ?? false
+  return policy
+}
+
 export interface AutomationConfig {
-  enabled: boolean; intervalMinutes: number; cooldownHours: number
+  enabled: boolean; intervalMinutes: number; cooldownMinutes: number; retryCount: number
   allGroups: boolean; groupIds: string[]; includeUngrouped: boolean
   statuses: string[]; allPlans: boolean; plans: string[]; enabledOnly: boolean
 }
-export const defaultAutomation = (): AutomationConfig => ({ enabled: false, intervalMinutes: 15, cooldownHours: 24, allGroups: true, groupIds: [], includeUngrouped: true, statuses: ['error'], allPlans: true, plans: [], enabledOnly: true })
+export const defaultAutomation = (): AutomationConfig => ({ enabled: false, intervalMinutes: 15, cooldownMinutes: 1440, retryCount: 0, allGroups: true, groupIds: [], includeUngrouped: true, statuses: ['error'], allPlans: true, plans: [], enabledOnly: true })
 export interface ImportSettings {
   notes: string; enabled: boolean; concurrencyLimit: number | null; weight: number
   modelAccess: { mode: 'all' | 'allowlist' | 'denylist'; models: string[] }; groupIds: string[]
@@ -21,7 +32,7 @@ export interface ImportRequest {
   workspaceId: string; transport: 'http' | 'prefer_websocket'; outboundProxyId: string
   loginProxyUrl: string; saveLoginNotes: boolean; settings: ImportSettings
 }
-export interface ImportProxy { id: string; name: string; endpoint: string; enabled: boolean; hasAuthentication: boolean }
+export interface ImportProxy { id: string; name: string; endpoint: string; enabled: boolean; hasAuthentication: boolean; accountCount?: number | null }
 export interface Options { groups: AccountGroup[]; proxies: ImportProxy[] }
 export interface EmailChangeRequest { requestId: string; email: string; password: string; totpSecret: string; newEmail: string; proxyUrl: string; outboundProxyId?: string }
 export interface EmailChangeRecord {

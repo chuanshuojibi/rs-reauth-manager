@@ -1,4 +1,5 @@
 import type { Account, Job, EmailCodePolicy, AutomationConfig, Options, EmailChangeRecord } from '../../types'
+import { schedulingKeys, schedulingPolicy, type SchedulingPolicy } from '../../types'
 import { isRecord } from '../request'
 
 function parseEmailCodePolicy(value: unknown): EmailCodePolicy {
@@ -7,9 +8,20 @@ function parseEmailCodePolicy(value: unknown): EmailCodePolicy {
   return value
 }
 
-export function parseConfig(value: unknown): { enabled: boolean; automation?: AutomationConfig; emailCodePolicy: EmailCodePolicy } {
+function parseScheduling(value: Record<string, unknown>): SchedulingPolicy {
+  const policy = schedulingPolicy()
+  for (const key of schedulingKeys) {
+    const flag = value[key]
+    if (flag === undefined) continue
+    if (typeof flag !== 'boolean') throw new Error('重新授权后启用账号配置无效')
+    policy[key] = flag
+  }
+  return policy
+}
+
+export function parseConfig(value: unknown): { enabled: boolean; automation?: AutomationConfig; emailCodePolicy: EmailCodePolicy } & SchedulingPolicy {
   if (!isRecord(value) || typeof value.enabled !== 'boolean') throw new Error('插件开关状态无效')
-  return { emailCodePolicy: parseEmailCodePolicy(value.emailCodePolicy), enabled: value.enabled, ...(value.automation === undefined ? {} : { automation: parseAutomation(value.automation) }) }
+  return { emailCodePolicy: parseEmailCodePolicy(value.emailCodePolicy), ...parseScheduling(value), enabled: value.enabled, ...(value.automation === undefined ? {} : { automation: parseAutomation(value.automation) }) }
 }
 
 const nullableString = (value: unknown) => value === null || typeof value === 'string'
@@ -25,6 +37,8 @@ function account(value: unknown): value is Account {
 function job(value: unknown): value is Job {
   return isRecord(value) && typeof value.requestId === 'string' && typeof value.accountId === 'string'
     && typeof value.message === 'string' && typeof value.step === 'string'
+    && (value.smsError === undefined || typeof value.smsError === 'string' && value.smsError.length <= 800)
+    && (value.phoneAttempt === undefined || typeof value.phoneAttempt === 'number' && Number.isSafeInteger(value.phoneAttempt) && value.phoneAttempt >= 0)
     && (value.label === undefined || typeof value.label === 'string' && value.label.length <= 254)
     && typeof value.status === 'string' && ['queued', 'running', 'success', 'failed', 'review', 'interrupted', 'cancelled'].includes(value.status)
     && nullableTime(value.startedAt) && nullableTime(value.finishedAt)
@@ -38,11 +52,13 @@ export function parseAccounts(value: unknown): { accounts: Account[] } {
     throw new Error('插件账号列表格式无效')
   return { accounts: value.accounts }
 }
-export function parseJobs(value: unknown): { jobs: Job[]; enabled?: boolean; automation?: AutomationConfig; emailCodePolicy: EmailCodePolicy } {
+export function parseJobs(value: unknown): { jobs: Job[]; blockedAccountIds: string[]; enabled?: boolean; automation?: AutomationConfig; emailCodePolicy: EmailCodePolicy } & SchedulingPolicy {
   if (!isRecord(value) || !Array.isArray(value.jobs) || !value.jobs.every(job))
     throw new Error('插件任务列表格式无效')
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new Error('插件开关状态无效')
-  return { emailCodePolicy: parseEmailCodePolicy(value.emailCodePolicy), jobs: value.jobs, ...(value.enabled === undefined ? {} : { enabled: value.enabled }), ...(value.automation === undefined ? {} : { automation: parseAutomation(value.automation) }) }
+  const blockedAccountIds = value.blockedAccountIds === undefined ? [] : value.blockedAccountIds
+  if (!Array.isArray(blockedAccountIds) || !blockedAccountIds.every(id => typeof id === 'string')) throw new Error('自动授权阻止列表格式无效')
+  return { emailCodePolicy: parseEmailCodePolicy(value.emailCodePolicy), ...parseScheduling(value), jobs: value.jobs, blockedAccountIds, ...(value.enabled === undefined ? {} : { enabled: value.enabled }), ...(value.automation === undefined ? {} : { automation: parseAutomation(value.automation) }) }
 }
 export function parseTick(value: unknown): { ok: true } {
   if (!isRecord(value) || value.ok !== true) throw new Error('插件任务推进结果无效')
@@ -51,14 +67,16 @@ export function parseTick(value: unknown): { ok: true } {
 
 export function parseAutomation(value: unknown): AutomationConfig {
   if (!isRecord(value) || !['enabled', 'allGroups', 'includeUngrouped', 'allPlans', 'enabledOnly'].every(k => typeof value[k] === 'boolean')
-    || !['intervalMinutes', 'cooldownHours'].every(k => typeof value[k] === 'number' && Number.isSafeInteger(value[k]) && Number(value[k]) > 0)
+    || !['intervalMinutes', 'cooldownMinutes'].every(k => typeof value[k] === 'number' && Number.isSafeInteger(value[k]) && Number(value[k]) > 0)
+    || Number(value.intervalMinutes) > 1440 || Number(value.cooldownMinutes) > 10080
+    || typeof value.retryCount !== 'number' || !Number.isInteger(value.retryCount) || value.retryCount < 0 || value.retryCount > 3
     || !['groupIds', 'statuses', 'plans'].every(k => Array.isArray(value[k]) && value[k].every((v: unknown) => typeof v === 'string')))
     throw new Error('自动授权配置格式无效')
   return value as unknown as AutomationConfig
 }
 export function parseOptions(value: unknown): Options {
   if (!isRecord(value) || !Array.isArray(value.groups) || !value.groups.every(g => isRecord(g) && typeof g.id === 'string' && typeof g.name === 'string')
-    || !Array.isArray(value.proxies) || !value.proxies.every(p => isRecord(p) && ['id', 'name', 'endpoint'].every(k => typeof p[k] === 'string') && typeof p.enabled === 'boolean' && typeof p.hasAuthentication === 'boolean'))
+    || !Array.isArray(value.proxies) || !value.proxies.every(p => isRecord(p) && ['id', 'name', 'endpoint'].every(k => typeof p[k] === 'string') && typeof p.enabled === 'boolean' && typeof p.hasAuthentication === 'boolean' && (p.accountCount == null || (typeof p.accountCount === 'number' && Number.isSafeInteger(p.accountCount) && p.accountCount >= 0))))
     throw new Error('导入选项格式无效')
   return value as unknown as Options
 }

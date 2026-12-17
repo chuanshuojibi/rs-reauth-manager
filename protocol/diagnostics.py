@@ -1,4 +1,4 @@
-"""Project protocol failures into fixed public enums, never raw upstream material."""
+"""Project protocol failures into public enums and short, redacted SMS feedback."""
 import re
 from urllib.parse import urlsplit
 
@@ -10,6 +10,8 @@ STAGES = {
     '/api/accounts/mfa/verify': 'mfa_verify',
     '/api/accounts/email-otp/validate': 'email_verify',
     '/api/accounts/email-otp/send': 'email_send',
+    '/api/accounts/add-phone/send': 'phone_send',
+    '/api/accounts/phone-otp/validate': 'phone_verify',
     '/api/accounts/passwordless/send-otp': 'email_send',
     '/api/accounts/workspace/select': 'workspace',
     '/api/accounts/organization/select': 'organization',
@@ -30,6 +32,10 @@ REASONS = {
     'mfa_totp_verification_failed': ('mfa', 'mfa_verification_failed'),
     'mfa_primary_factor_required': ('human', 'primary_factor_required'),
     'phone_required': ('human', 'phone_required'),
+    'phone_challenge_invalid': ('human', 'phone_challenge_invalid'),
+    'phone_send_failed': ('human', 'phone_send_failed'),
+    'phone_verify_failed': ('human', 'phone_verify_failed'),
+    'phone_forbidden': ('human', 'phone_forbidden'),
     'add_phone_requires_sms_client': ('human', 'phone_required'),
     'session_login_required': ('human', 'session_login_required'),
     'email_otp_requires_mail_client': ('human', 'email_code_required'),
@@ -85,6 +91,52 @@ def stage_for_url(url):
     return 'unknown'
 
 
+def sms_send_failure(status, body, secrets):
+    """Only display structured API errors. Never fall back to raw HTTP content."""
+    body = body if isinstance(body, dict) else {}
+    error, detail = body.get("error"), body.get("detail")
+    fields = [item for item in (error, detail, body) if isinstance(item, dict)]
+
+    def first(*keys):
+        return next((item[key].strip() for item in fields for key in keys
+                     if isinstance(item.get(key), str) and item[key].strip()), "")
+
+    code = first("code", "error_code")
+    message = first("message", "error_description", "description", "reason")
+    if isinstance(error, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]*", error):
+        code = code or error
+    if not message:
+        message = next((s for s in (detail, error) if isinstance(s, str) and s != code), "")
+    code = code or first("type")
+    # Do not scan or copy arbitrary response-sized strings into the UI.
+    if len(message) > 4096:
+        message = ""
+    blocked = re.search(
+        r"rate[_ -]?limit|too[_ -]many[_ -](requests|attempts|phone verification)|invalid[_ -](auth[_ -]step|state|session)"
+        r"|session.{0,30}(expired|invalid|no longer valid)|captcha|security_challenge|access_denied",
+        " ".join((code, first("type"), message)), re.I,
+    )
+    retry = not blocked and (
+        status in {400, 409, 422} or (status == 200 and bool(error))
+        or (500 <= status < 600 and code == 'phone_verification_send_failed')
+    )
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", code) or re.search(r"\d{6}|^sk-|^eyJ", code):
+        code = ""
+    for secret in secrets:
+        if secret:
+            message = message.replace(secret, "***")
+            if secret in code:
+                code = ""
+    message = " ".join(message.split())
+    message = re.sub(r"https?://\S+|(?<!\S)\S+@\S+|\bsk-[\w-]+", "***", message, flags=re.I)
+    if re.search(r"[<>{}\x00-\x1f\u202a-\u202e\u2066-\u2069]|://|@|bearer|cookie|authorization|password|token|secret"
+                 r"|(?:state|code|session|verifier)\s*[:=]|[a-zA-Z0-9_-]{32,}", message, re.I):
+        message = ""
+    message = re.sub(r"\+?(?:\d[ ().-]*){5,}\d", "***", message)
+    summary = " · ".join(part for part in (f"HTTP {status}", code, message[:300]) if part)
+    return summary, retry
+
+
 def transport_reason(exc):
     # Exception messages can include proxy authentication and authorization URLs.
     code = getattr(exc, 'code', None)
@@ -115,7 +167,7 @@ def describe_failure(result=None, *, attempt=None, exception=None):
         stage = {'log-in': 'login', 'mfa-challenge': 'mfa_factor', 'email-verification': 'email_verify', 'workspace': 'workspace', 'organization': 'organization', 'consent': 'consent', 'edge-challenge': 'authorize', 'add-phone': 'phone'}.get(page, 'unknown') if isinstance(page, str) else 'unknown'
     if reason in {'fallback_identity', 'state', 'invalid_state'}:
         stage = 'identity' if reason == 'fallback_identity' else 'callback'
-    if reason in {'phone_required', 'add_phone_requires_sms_client'}:
+    if reason in {'phone_required', 'add_phone_requires_sms_client', 'phone_challenge_invalid'}:
         stage = 'phone'
     if reason == 'session_login_required':
         stage = 'login'

@@ -34,9 +34,11 @@ impl Pagination {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Proxy {
     id: String,
     endpoint: String,
+    has_authentication: bool,
     enabled: bool,
     revision: u64,
 }
@@ -121,7 +123,11 @@ pub async fn binding(host: &HostClient, account: &Value) -> Result<Value, Plugin
             if proxy.id.is_empty() || proxy.revision == 0 || binding.is_some() {
                 return Err(fault(INVALID));
             }
-            binding = Some(json!({"id":proxy.id,"revision":proxy.revision}));
+            binding = Some(json!({
+                "id": proxy.id,
+                "revision": proxy.revision,
+                "hasAuthentication": proxy.has_authentication,
+            }));
         }
         if last {
             return binding.ok_or_else(|| fault(INVALID));
@@ -130,9 +136,86 @@ pub async fn binding(host: &HostClient, account: &Value) -> Result<Value, Plugin
     Err(fault(INVALID))
 }
 
+pub enum Route {
+    Local(String),
+    Cpr { id: String, revision: u64 },
+}
+
+impl Route {
+    pub fn managed(proxy: &Value) -> Result<Self, PluginFault> {
+        let id = proxy["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            .ok_or_else(|| fault(INVALID))?;
+        let revision = proxy["revision"]
+            .as_u64()
+            .filter(|r| *r > 0)
+            .ok_or_else(|| fault(INVALID))?;
+        Ok(Self::Cpr {
+            id: id.to_owned(),
+            revision,
+        })
+    }
+}
+
+pub fn account_route(account: &Value) -> Result<Route, PluginFault> {
+    match endpoint(account)? {
+        None => Ok(Route::Local(String::new())),
+        Some(_) => Route::managed(&account["_proxyBinding"]),
+    }
+}
+
+pub fn validate_url(address: &str, endpoint: &str, require_auth: bool) -> Result<(), PluginFault> {
+    let mut parsed = url::Url::parse(address).map_err(|_| fault("登录代理地址无效"))?;
+    if !["http", "https", "socks5", "socks5h"].contains(&parsed.scheme())
+        || parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(fault("登录代理协议无效"));
+    }
+    if require_auth && parsed.username().is_empty() && parsed.password().is_none() {
+        return Err(fault("所选代理需要认证，请补填代理用户名和密码"));
+    }
+    parsed.set_username("").map_err(|_| fault("登录代理无效"))?;
+    parsed
+        .set_password(None)
+        .map_err(|_| fault("登录代理无效"))?;
+    let endpoint = url::Url::parse(endpoint).map_err(|_| fault("代理地址无效"))?;
+    if parsed != endpoint {
+        return Err(fault("登录代理与所选 CPR 代理地址不一致"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_proxy_requires_an_exact_binding_and_revision() {
+        let mut account = json!({"outboundProxyEndpoint":"https://proxy.example"});
+        for binding in [
+            Value::Null,
+            json!({"id":"", "revision":1}),
+            json!({"id":"p1","revision":0}),
+        ] {
+            account["_proxyBinding"] = binding;
+            assert!(account_route(&account).is_err());
+        }
+        account["_proxyBinding"] = json!({"id":"p1","revision":2});
+        assert!(
+            matches!(account_route(&account), Ok(Route::Cpr { id, revision: 2 }) if id == "p1")
+        );
+    }
+
+    #[test]
+    fn bound_proxy_must_match_endpoint_and_required_authentication() {
+        let endpoint = "http://127.0.0.1:21001/";
+        assert!(validate_url("http://fixture:pass@127.0.0.1:21001", endpoint, true).is_ok());
+        assert!(validate_url(endpoint, endpoint, true).is_err());
+        assert!(validate_url("http://fixture:pass@127.0.0.1:21002", endpoint, true).is_err());
+    }
 
     #[test]
     fn only_explicit_empty_proxy_is_direct() {

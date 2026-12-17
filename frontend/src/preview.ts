@@ -1,5 +1,5 @@
 import { applyTheme, createTheme } from '@codex-proxy/ui/theme'
-import { defaultAutomation } from './types'
+import { defaultAutomation, schedulingKeys, schedulingPolicy } from './types'
 import type { Account, Job, EmailChangeRecord } from './types'
 import { normalizeEmailSuffix } from './utilities/emailSuffix'
 export function installPreview() {
@@ -15,13 +15,15 @@ export function installPreview() {
   let emailSuffix = ''
   let automation = defaultAutomation()
   let emailCodePolicy = 'wait'
+  const scheduling = schedulingPolicy()
+  const loggedOut = new Set<string>()
   const diagnostics = ['创建 2FA 验证挑战：上游未成功创建 2FA 验证挑战，并非已确认验证码错误（最后响应 HTTP 403）', '提交 2FA 动态码：上游限制登录频率，不自动重试（最后响应 HTTP 429）', '密码验证：请求超时，保留原代理，不自动重试', '2FA 验证未通过，请检查原账号备注']
   jobs.push(...diagnostics.map((message, i): Job => ({ requestId: `preview-diagnostic:${i}`, accountId: `acct_preview_${i + 1}`, status: 'failed', step: 'failed', message, startedAt: Date.now() - 10000, finishedAt: Date.now() })))
   const encode = (body: unknown) => ({ status: 200, contentType: 'application/json', body: new TextEncoder().encode(JSON.stringify(body)).buffer as ArrayBuffer })
   window.codexProxyPlugin = { version: 2, theme, async request(input) {
     const body = input.body ? JSON.parse(input.body) : {}
     if (input.path === 'api/accounts') return encode({ accounts })
-    if (input.path === 'api/jobs') return encode({ jobs, enabled, automation, emailCodePolicy })
+    if (input.path === 'api/jobs') return encode({ jobs, enabled, automation, emailCodePolicy, ...scheduling })
     if (input.path === 'api/options') return encode({ groups: [{ id: 'preview-primary', name: '示例部署组' }, { id: 'preview-shared', name: '跨区域共享账号组' }], proxies: [{ id: 'preview-proxy', name: '示例代理', endpoint: 'http://127.0.0.1:21001', enabled: true, hasAuthentication: false }] })
     if (input.path === 'api/email-changes') return encode({ records: [...emailChanges].reverse() })
     if (input.path === 'api/email-settings') {
@@ -66,11 +68,12 @@ export function installPreview() {
     }
     if (input.path === 'api/config') {
       if (body.emailCodePolicy) emailCodePolicy = body.emailCodePolicy
+      for (const key of schedulingKeys) if (typeof body[key] === 'boolean') scheduling[key] = body[key]
       enabled = body.enabled
       if (!enabled) for (const r of emailChanges) if (r.status === 'running') { r.status = 'cancelled'; r.message = '插件已关闭'; emailCredentials.delete(r.requestId) }
       if (body.automation) automation = body.automation
       if (!enabled) for (const j of jobs) if (['queued', 'running'].includes(j.status)) { j.status = j.step = 'cancelled'; j.message = '插件已关闭，已停止队列'; j.finishedAt = Date.now() }
-      return encode({ enabled, automation, emailCodePolicy })
+      return encode({ enabled, automation, emailCodePolicy, ...scheduling })
     }
     if (!enabled && ['api/submit', 'api/logout', 'api/workspace-detect', 'api/force-submit', 'api/free-fallback'].includes(input.path)) throw new Error('插件已关闭，请先打开插件开关')
     if (input.path === 'api/logout') {
@@ -94,7 +97,37 @@ export function installPreview() {
     }
     if (input.path === 'api/submit') { jobs = [...jobs.filter(j => ['queued', 'running'].includes(j.status)), ...body.accountIds.map((id: string) => ({ requestId: `${body.requestId}:${id}`, accountId: id, status: 'queued', step: 'queued', message: '', startedAt: null, finishedAt: null }))]; return encode({ jobs }) }
     if (input.path === 'api/cancel') { for (const j of jobs) if (['queued', 'running'].includes(j.status) && (!body.requestId || body.requestId === j.requestId)) { j.status = j.step = 'cancelled'; j.message = '已取消'; j.finishedAt = Date.now() } return encode({ jobs }) }
-    if (input.path === 'api/tick') { const j = jobs.find(j => ['queued', 'running'].includes(j.status)); if (j) { if (j.status === 'queued') { j.status = 'running'; j.step = j.kind === 'logout' ? 'logout' : 'login'; j.startedAt = Date.now() } else { j.status = j.step = 'success'; j.message = j.forceWorkspaceId ? '管理员已确认，其他工作区授权已写回原账号，已停止调度' : '新授权已写回原账号，配置校验通过'; if (j.kind === 'logout') { accounts.find(a => a.id === j.accountId)!.enabled = false; j.step = 'logged_out'; j.message = '模拟退出所有登录，已停止调度，未访问真实账号' } if (j.forceWorkspaceId) { const a = accounts.find(a => a.id === j.accountId)!; a.enabled = false; a.status = 'normal'; a.workspaceId = j.forceWorkspaceId } j.finishedAt = Date.now() } } return encode({ ok: true }) }
+    if (input.path === 'api/tick') {
+      const j = jobs.find(j => ['queued', 'running'].includes(j.status))
+      if (j?.status === 'queued') {
+        j.status = 'running'
+        j.step = j.kind === 'logout' ? 'logout' : 'login'
+        j.startedAt = Date.now()
+      } else if (j) {
+        const account = accounts.find(a => a.id === j.accountId)
+        j.status = j.step = 'success'
+        j.message = '新授权已写回原账号，配置校验通过'
+        if (account && j.kind === 'logout') {
+          account.enabled = false
+          loggedOut.add(account.id)
+          j.step = 'logged_out'
+          j.message = '模拟退出所有登录，已停止调度，未访问真实账号'
+        } else if (account && j.kind !== 'import') {
+          if (j.forceWorkspaceId) {
+            account.enabled = scheduling.enableAfterWorkspaceChange
+            account.workspaceId = j.forceWorkspaceId
+            j.message = '管理员已确认，其他工作区授权已写回原账号'
+          } else {
+            account.enabled ||= loggedOut.has(account.id) ? scheduling.enableAfterLogoutReauth : scheduling.enableAfterReauth
+          }
+          loggedOut.delete(account.id)
+          account.status = 'normal'
+          j.message += account.enabled ? '，已启用调度' : '，已停止调度'
+        }
+        j.finishedAt = Date.now()
+      }
+      return encode({ ok: true })
+    }
     throw new Error('未知预览请求')
   } }
 }
