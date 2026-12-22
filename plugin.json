@@ -14,6 +14,6 @@
   "resources": { "web/index.html": "text/html", "web/app.js": "text/javascript", "web/app.css": "text/css", "runtime/runtime.tar.gz": "application/gzip", "legal/NOTICE.md": "text/plain", "legal/Apache-2.0.txt": "text/plain" },
   "state": [
     { "namespace": "reauth-manager", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 10, "maximumBytes": 1048576, "maximumValueBytes": 262144, "migratesFrom": [] },
-    { "namespace": "degrade-state", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 2000, "maximumBytes": 33554432, "maximumValueBytes": 262144, "migratesFrom": [] }
+    { "namespace": "degrade-state", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 2000, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [] }
   ]
 }

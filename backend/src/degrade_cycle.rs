@@ -33,9 +33,10 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CycleState {
+    #[default]
     Normal,
     LoggingOut,
     Cooling,
@@ -43,12 +44,6 @@ pub enum CycleState {
     Rechecking,
     Review,
     Cancelled,
-}
-
-impl Default for CycleState {
-    fn default() -> Self {
-        Self::Normal
-    }
 }
 
 impl CycleState {
@@ -418,7 +413,7 @@ pub async fn list_response(host: &HostClient) -> Result<Value, PluginFault> {
             cycles.push(cycle);
         }
     }
-    cycles.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    cycles.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     Ok(json!({
         "config": config,
         "cycles": cycles,

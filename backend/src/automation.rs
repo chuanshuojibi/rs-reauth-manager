@@ -259,8 +259,13 @@ pub async fn scan(host: &HostClient, queue: &mut Queue) -> Result<bool, PluginFa
         let previous = queue.auto_attempts.get(id);
         // 宿主自行恢复后结束本轮重试，释放记录，即便规则包含正常账号，本轮也不登录
         if a["status"] == "normal"
-            && previous.is_some_and(|attempt| attempt.revision_retry() && attempt.ready(time, &queue.automation))
-            && !queue.jobs.iter().any(|job| job.account_id == id && job.active())
+            && previous.is_some_and(|attempt| {
+                attempt.revision_retry() && attempt.ready(time, &queue.automation)
+            })
+            && !queue
+                .jobs
+                .iter()
+                .any(|job| job.account_id == id && job.active())
         {
             queue.auto_attempts.remove(id);
             continue;
@@ -341,7 +346,9 @@ mod tests {
         let old: Attempt = serde_json::from_value(json!({"at": 10, "failures": 1})).unwrap();
         assert!(!old.revision_retry());
         queue.auto_attempts.insert("fixture".into(), old);
-        queue.jobs.push(Job::queued("auto".into(), "fixture".into(), true));
+        queue
+            .jobs
+            .push(Job::queued("auto".into(), "fixture".into(), true));
         let conflict = || WriteError::RevisionAdvanced { from: 2, to: 3 };
         write_error(&mut queue.jobs[0], conflict(), true);
         record_failure(&mut queue, 0, false);
