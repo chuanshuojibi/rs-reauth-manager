@@ -1,6 +1,7 @@
 //! 管理接口、授权队列与宿主生命周期的组合
 
 mod automation;
+mod degrade_cycle;
 mod diagnostics;
 mod email_change;
 mod host;
@@ -312,6 +313,10 @@ fn registration() -> ManagementRegistration {
             ("POST", "api/workspace-detect"),
             ("POST", "api/force-submit"),
             ("POST", "api/free-fallback"),
+            ("GET", "api/degrade-cycles"),
+            ("POST", "api/degrade-config"),
+            ("POST", "api/degrade-event"),
+            ("POST", "api/degrade-action"),
         ]
         .into_iter()
         .map(|(m, p)| ManagementRoute {
@@ -555,6 +560,11 @@ impl Manager {
         if !queue.enabled {
             return Ok(());
         }
+        if self.worker.is_none() {
+            let _ = degrade_cycle::tick(host, &queue).await;
+            let refreshed = host::load(host).await?;
+            queue = refreshed.0;
+        }
         if self.worker.is_none() && automation::scan(host, &mut queue).await? {
             host::save(host, &queue, version).await?;
             let loaded = host::load(host).await?;
@@ -760,6 +770,7 @@ impl Manager {
             }
             automation::record_failure(&mut queue, position, transient);
             let finished = &queue.jobs[position];
+            let finished_clone = finished.clone();
             if finished.kind == "logout" && finished.step == "logged_out" {
                 queue
                     .auto_attempts
@@ -788,6 +799,7 @@ impl Manager {
             } else {
                 host::save(host, &queue, version).await?;
             }
+            let _ = degrade_cycle::on_job_finished(host, &finished_clone).await;
             return Ok(());
         }
         self.start_queued(host, queue, version).await
@@ -891,6 +903,7 @@ async fn handle(
             "api/options" => importing::options(&call.host).await,
             "api/email-changes" => email_change::list(&call.host).await,
             "api/email-settings" => email_change::settings(&call.host, None).await,
+            "api/degrade-cycles" => degrade_cycle::list_response(&call.host).await,
             "api/jobs" => {
                 let queue = host::load(&call.host).await?.0;
                 let blocked: Vec<_> = queue
@@ -916,6 +929,15 @@ async fn handle(
     }
     if call.request.path == "api/email-settings" {
         return email_change::settings(&call.host, Some(&call.payload)).await;
+    }
+    if call.request.path == "api/degrade-config" {
+        return degrade_cycle::update_config(&call.host, &call.payload).await;
+    }
+    if call.request.path == "api/degrade-event" {
+        return degrade_cycle::handle_event(&call.host, &call.payload).await;
+    }
+    if call.request.path == "api/degrade-action" {
+        return degrade_cycle::handle_action(&call.host, &call.payload).await;
     }
     if [
         "api/email-code",

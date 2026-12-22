@@ -39,3 +39,20 @@ export interface EmailChangeRecord {
   requestId: string; email: string; newEmail: string; status: 'running' | 'verifying' | 'success' | 'failed' | 'review' | 'interrupted' | 'cancelled'
   step: string; message: string; createdAt: number; hasCredentials: boolean; logs?: { at: number; message: string }[]
 }
+export type DegradeCycleState = 'normal' | 'logging_out' | 'cooling' | 'reauthing' | 'rechecking' | 'review' | 'cancelled'
+export type DegradeManualAction = 'trigger_now' | 'retry_logout' | 'cancel' | 'force_enable'
+export interface DegradeConfig {
+  enabled: boolean; cooldownHours: number; degradedGroupId: string; normalGroupId: string
+  jzjcPluginId: string; maxRecheckRetries: number; maxRounds: number
+}
+export const defaultDegradeConfig = (): DegradeConfig => ({
+  enabled: false, cooldownHours: 50, degradedGroupId: '', normalGroupId: '',
+  jzjcPluginId: 'personal.modeltrace-health', maxRecheckRetries: 1, maxRounds: 0,
+})
+export interface DegradeTimelineEvent { at: number; round: number; event: string; state: DegradeCycleState; message: string }
+export interface DegradeCycle {
+  accountId: string; state: DegradeCycleState; cycleId: string; round: number
+  totalDegraded: number; totalRecovered: number; degradedAt: number | null; loggedOutAt: number | null
+  cooldownUntil: number | null; lastVerdict: string | null; lastError: string | null
+  updatedAt: number; timeline: DegradeTimelineEvent[]
+}

@@ -249,6 +249,7 @@ pub async fn scan(host: &HostClient, queue: &mut Queue) -> Result<bool, PluginFa
         all.iter().any(|a| a["id"] == *id)
             && (matches!(attempt, Attempt::Retry { .. }) || !attempt.ready(time, &queue.automation))
     });
+    let degrade_blocked = crate::degrade_cycle::blocked_account_ids(host).await;
     let mut slots = 100usize.saturating_sub(queue.jobs.iter().filter(|j| j.active()).count());
     for a in all {
         let Some(id) = a["id"].as_str() else { continue };
@@ -264,7 +265,8 @@ pub async fn scan(host: &HostClient, queue: &mut Queue) -> Result<bool, PluginFa
             queue.auto_attempts.remove(id);
             continue;
         }
-        if !queue.automation.matches(a)
+        if degrade_blocked.contains(id)
+            || !queue.automation.matches(a)
             || a["notesValid"] != true
             || (previous.is_some_and(Attempt::revision_retry) && a["status"] != "error")
             || (previous.is_none() && queue.auto_attempts.len() >= 1000)
