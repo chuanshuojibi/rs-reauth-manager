@@ -24,6 +24,42 @@ pub fn query(path: &str, pairs: &[(&str, &str)]) -> String {
     query.extend_pairs(pairs.iter().copied());
     format!("{path}?{}", query.finish())
 }
+pub async fn state_get(
+    host: &HostClient,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<(Value, u64)>, PluginFault> {
+    let reply = host
+        .call(
+            "host.state.get",
+            json!({"namespace": namespace, "key": key}),
+            vec![],
+        )
+        .await
+        .map_err(|e| e.into_plugin_fault())?;
+    let data: StateGetResult =
+        serde_json::from_value(reply.result).map_err(|_| fault("插件状态读取失败"))?;
+    Ok(data.record.map(|r| (r.value, r.version)))
+}
+pub async fn state_put(
+    host: &HostClient,
+    namespace: &str,
+    key: &str,
+    value: Value,
+    expected_version: Option<u64>,
+) -> Result<(), PluginFault> {
+    let reply = host
+        .call(
+            "host.state.put",
+            json!({"namespace": namespace, "key": key, "value": value, "expected_version": expected_version}),
+            vec![],
+        )
+        .await
+        .map_err(|e| e.into_plugin_fault())?;
+    let _: StatePutResult =
+        serde_json::from_value(reply.result).map_err(|_| fault("插件状态保存失败"))?;
+    Ok(())
+}
 pub async fn load(host: &HostClient) -> Result<(crate::Queue, Option<u64>), PluginFault> {
     let reply = host
         .call(

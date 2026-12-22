@@ -139,10 +139,12 @@ pub async fn finish(host: &HostClient, job: &mut Job, current: &Worker, output: 
             job.finish("review", "上游已确认退出所有登录，但账号配置发生变化或停止调度状态未确认；请人工核对，不会自动重登");
             return;
         }
-        job.finish(
-            "success",
-            "上游已确认退出所有登录，已停止调度；需要时请手动重新授权",
-        );
+        let message = if crate::degrade_cycle::is_degrade_logout_job(job) {
+            "降智闭环：上游已确认退出所有登录（保留账号 notes），已停止调度并准备进入冷却"
+        } else {
+            "上游已确认退出所有登录，已停止调度；需要时请手动重新授权"
+        };
+        job.finish("success", message);
         job.step = "logged_out".into();
         return;
     }

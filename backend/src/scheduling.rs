@@ -80,7 +80,10 @@ impl Queue {
         snapshot: &Value,
         event: Option<&str>,
     ) -> Decision {
-        if job.status != "running" || !matches!(job.kind.as_str(), "" | "reauth") {
+        if job.status != "running"
+            || !matches!(job.kind.as_str(), "" | "reauth")
+            || crate::degrade_cycle::is_degrade_reauth_job(job)
+        {
             return Decision::Preserve("");
         }
         let start: Policy =
