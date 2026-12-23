@@ -7,6 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+rustix = { version = "1.1.5", features = ["time"] }
 gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "fb2604c09f5ee6ae9254a2859c9e0750c2d9f3e4", features = ["io"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"

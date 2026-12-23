@@ -1161,7 +1161,9 @@ pub async fn ops_summary(host: &HostClient, offset: usize) -> Result<Value, Plug
         }
         items.push(row);
     }
-    Ok(json!({"version":1,"at":now(),"total":total,"items":items}))
+    Ok(
+        json!({"version":1,"at":now(),"metrics":(offset==0).then(crate::metrics::sample),"total":total,"items":items}),
+    )
 }
 
 #[cfg(test)]

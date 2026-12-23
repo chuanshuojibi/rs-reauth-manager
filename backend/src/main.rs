@@ -7,6 +7,7 @@ mod email_change;
 mod host;
 mod importing;
 mod logout;
+mod metrics;
 mod proxies;
 mod proxy_http;
 mod recovery;

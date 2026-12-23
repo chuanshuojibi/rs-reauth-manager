@@ -382,6 +382,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "gateway-plugin-sdk",
+ "rustix",
  "serde",
  "serde_json",
  "tar",
