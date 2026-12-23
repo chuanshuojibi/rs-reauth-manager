@@ -48,7 +48,7 @@ def run_logout(data, emit):
         emit("step", step="logout")
         started = time.monotonic()
         emit('diagnostic', entry={'action':'request', 'stage':'logout', 'method':'POST'})
-        response = session.request("POST", URL, headers=headers, data=b"", allow_redirects=False, timeout=30)
+        response = session.request("POST", URL, headers=headers, data=b"", allow_redirects=False, timeout=45)
         status = response.status_code
         emit('diagnostic', entry={'action':'response', 'stage':'logout', 'method':'POST', 'httpStatus':status, 'elapsedMs':int((time.monotonic() - started) * 1000)})
         if status == 200:

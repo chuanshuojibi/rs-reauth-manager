@@ -700,7 +700,7 @@ async fn enqueue_job(
 
 /// 当队列中的闭环退登或闭环重登任务结束时由 `Manager::tick()` 回调
 pub async fn on_job_finished(host: &HostClient, job: &Job) -> Result<(), PluginFault> {
-    if !is_degrade_logout_job(job) && !is_degrade_reauth_job(job) {
+    if job.active() || (!is_degrade_logout_job(job) && !is_degrade_reauth_job(job)) {
         return Ok(());
     }
     let (cfg, _) = load_config(host).await?;
@@ -735,9 +735,14 @@ pub async fn on_job_finished(host: &HostClient, job: &Job) -> Result<(), PluginF
                 ),
             );
         } else {
+            let detail = if job.message.is_empty() {
+                "任务未返回具体原因"
+            } else {
+                &job.message
+            };
             cycle.state = CycleState::Review;
-            cycle.last_error = Some(job.message.clone());
-            cycle.push_event("logout_failed", format!("退登未确认：{}", job.message));
+            cycle.last_error = Some(detail.to_owned());
+            cycle.push_event("logout_failed", format!("退登未确认：{detail}"));
         }
         save_account(host, &cycle, version).await?;
         return Ok(());

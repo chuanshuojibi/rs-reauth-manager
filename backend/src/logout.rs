@@ -151,12 +151,31 @@ pub async fn finish(host: &HostClient, job: &mut Job, current: &Worker, output: 
     let status = output["httpStatus"]
         .as_u64()
         .filter(|v| (100..=599).contains(v));
-    let message = match (output["code"].as_str(), status) {
-        (Some("logout_rejected"), Some(401 | 403)) => {
+    let message = match (
+        output["code"].as_str(),
+        status,
+        output["diagnostic"]["reason"].as_str(),
+    ) {
+        (Some("logout_rejected"), Some(401 | 403), _) => {
             "上游拒绝退出请求，当前授权无效或无权限；已停止调度，请手动重新授权后重试"
         }
-        (Some("logout_rejected"), Some(429)) => "上游限制退出请求频率；已停止调度，不会自动重试",
-        (Some("logout_credentials"), _) => "退出凭据或代理格式无效，未发送退出请求；已停止调度",
+        (Some("logout_rejected"), Some(429), _) => "上游限制退出请求频率；已停止调度，不会自动重试",
+        (Some("logout_credentials"), _, _) => "退出凭据或代理格式无效，未发送退出请求；已停止调度",
+        (Some("proxy"), _, Some("proxy_timeout")) => {
+            "退出请求等待代理响应超时，结果未确认；已停止调度，请核对所有设备登录状态后重试"
+        }
+        (Some("proxy"), _, Some("proxy_changed")) => {
+            "代理配置已变化，退出请求未发送；已停止调度，请核对代理后重试"
+        }
+        (Some("proxy"), _, Some("proxy_interrupted")) => {
+            "退出请求在代理转发中被中断，结果未确认；已停止调度，请核对所有设备登录状态"
+        }
+        (Some("proxy"), _, Some("proxy_body_failed")) => {
+            "读取退出响应体失败，结果未确认；已停止调度，请核对所有设备登录状态"
+        }
+        (Some("proxy"), _, Some("proxy_upstream" | "proxy_http_failed" | "proxy_rejected" | "managed_proxy_failed")) => {
+            "通过 CPR 代理转发退出请求失败，结果未确认；已停止调度，请检查代理可用性后重试"
+        }
         _ => "退出请求结果未确认；已停止调度，请核对所有设备登录状态，不会自动重试或重登",
     };
     job.finish(

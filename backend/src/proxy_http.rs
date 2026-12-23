@@ -2,6 +2,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gateway_plugin_sdk::{
+    ErrorCode,
     call::host::{HttpRequest, ProxyHttpRequest},
     client::HostClient,
 };
@@ -63,11 +64,16 @@ fn decode(value: Value) -> Option<(HttpRequest, Vec<u8>)> {
     ))
 }
 
-pub async fn exchange(host: &HostClient, id: &str, revision: u64, value: Value) -> Option<Vec<u8>> {
-    let (request, body) = decode(value)?;
+pub async fn exchange(
+    host: &HostClient,
+    id: &str,
+    revision: u64,
+    value: Value,
+) -> Result<Vec<u8>, &'static str> {
+    let (request, body) = decode(value).ok_or("managed_proxy_failed")?;
     // 宿主每次按 ID 解析最新配置，发送前核对登录开始时的版本
     if !crate::importing::proxy_current(host, id, revision).await {
-        return None;
+        return Err("proxy_changed");
     }
     let response = host
         .proxy_http(
@@ -78,8 +84,19 @@ pub async fn exchange(host: &HostClient, id: &str, revision: u64, value: Value) 
             body,
         )
         .await
-        .ok()?;
-    let body = response.body.collect(8 * 1024 * 1024).await.ok()?;
+        .map_err(|err| match err.code {
+            ErrorCode::Timeout => "proxy_timeout",
+            ErrorCode::Upstream => "proxy_upstream",
+            ErrorCode::Rejected | ErrorCode::InvalidInput | ErrorCode::PermissionDenied => {
+                "proxy_rejected"
+            }
+            _ => "proxy_http_failed",
+        })?;
+    let body = response
+        .body
+        .collect(8 * 1024 * 1024)
+        .await
+        .map_err(|_| "proxy_body_failed")?;
     let headers: Vec<_> = response
         .headers
         .into_iter()
@@ -89,9 +106,9 @@ pub async fn exchange(host: &HostClient, id: &str, revision: u64, value: Value) 
     let mut bytes = serde_json::to_vec(&json!({
         "status": response.status, "headers": headers, "body": STANDARD.encode(body),
     }))
-    .ok()?;
+    .map_err(|_| "managed_proxy_failed")?;
     bytes.push(b'\n');
-    Some(bytes)
+    Ok(bytes)
 }
 
 #[cfg(test)]

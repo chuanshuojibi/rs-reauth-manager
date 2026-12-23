@@ -67,7 +67,7 @@ impl Worker {
         };
         // 上次宿主调用若在转发中取消，无法确认请求是否已发送
         if self.forwarding {
-            return self.stop_proxy();
+            return self.stop_proxy("proxy_interrupted");
         }
         let start = tokio::time::Instant::now();
         for _ in 0..6 {
@@ -87,16 +87,23 @@ impl Worker {
             };
             self.forwarding = true;
             let reply = tokio::time::timeout(
-                std::time::Duration::from_millis(remaining.min(30_000)),
+                std::time::Duration::from_millis(remaining.min(45_000)),
                 async {
                     let bytes = crate::proxy_http::exchange(host, id, *revision, request).await?;
-                    self.input.as_mut()?.write_all(&bytes).await.ok()
+                    self.input
+                        .as_mut()
+                        .ok_or("managed_proxy_failed")?
+                        .write_all(&bytes)
+                        .await
+                        .map_err(|_| "managed_proxy_failed")
                 },
             )
             .await;
             self.forwarding = false;
-            if !matches!(reply, Ok(Some(()))) {
-                return self.stop_proxy();
+            match reply {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => return self.stop_proxy(reason),
+                Err(_) => return self.stop_proxy("proxy_timeout"),
             }
             // 快速连续的跳转可在同一轮处理，输入验证码时立即让出
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -104,14 +111,14 @@ impl Worker {
         Ok(())
     }
 
-    fn stop_proxy(&mut self) -> Result<(), PluginFault> {
+    fn stop_proxy(&mut self, reason: &'static str) -> Result<(), PluginFault> {
         let _ = self.child.start_kill();
         self.output
             .lock()
             .map_err(|_| fault("协议进度读取失败"))?
             .result = Some(json!({
             "event":"error", "code":"proxy",
-            "diagnostic":{"stage":"managed_proxy","reason":"managed_proxy_failed"}
+            "diagnostic":{"stage":"managed_proxy","reason":reason}
         }));
         Ok(())
     }
