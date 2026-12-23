@@ -1,3 +1,4 @@
+import { request, isRecord } from './api/request'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from './api'
 import { isActive, isUnfinished, needsReauth, planKey, planLabel } from './format'
@@ -204,6 +205,8 @@ export function useReauthManager() {
   onMounted(async () => {
     document.addEventListener('visibilitychange', onVisibility)
     await load()
+    const focus = await request('GET', 'api/ops-focus').catch(() => null)
+    if (isRecord(focus) && typeof focus.id === 'string' && !search.value && accounts.value.some(a => a.id === focus.id)) search.value = focus.id
     await poll()
   })
   onUnmounted(() => { destroyed = true; document.removeEventListener('visibilitychange', onVisibility); clearTimeout(timer) })

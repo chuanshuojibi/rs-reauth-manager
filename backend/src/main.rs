@@ -289,6 +289,9 @@ fn workspace_choices(output: &Value) -> Vec<WorkspaceChoice> {
 fn registration() -> ManagementRegistration {
     ManagementRegistration {
         routes: [
+            ("GET", "api/ops-summary"),
+            ("GET", "api/ops-focus"),
+            ("POST", "api/ops-focus"),
             ("GET", "api/accounts"),
             ("GET", "api/jobs"),
             ("GET", "api/options"),
@@ -905,6 +908,43 @@ async fn handle(
     manager: &mut Manager,
     call: TypedCall<ManagementRequest>,
 ) -> Result<Value, PluginFault> {
+    if call.request.method == "GET"
+        && call.request.path == "api/ops-summary"
+        && call.payload.is_empty()
+    {
+        let offset = call
+            .request
+            .query
+            .trim_start_matches('?')
+            .strip_prefix("offset=")
+            .unwrap_or("0")
+            .parse::<usize>()
+            .map_err(|_| fault("分页参数无效"))?;
+        return degrade_cycle::ops_summary(&call.host, offset).await;
+    }
+    if call.request.path == "api/ops-focus" {
+        let entry = host::state_get(&call.host, "reauth-manager", "ops-focus").await?;
+        if call.request.method == "GET" {
+            return Ok(entry
+                .map(|e| e.0)
+                .filter(|e| e["expires"].as_u64().unwrap_or_default() > now())
+                .unwrap_or(json!({})));
+        }
+        let v: Value = serde_json::from_slice(&call.payload).map_err(|_| fault("目标账号无效"))?;
+        let id = v["id"]
+            .as_str()
+            .filter(|x| !x.is_empty() && x.len() <= 128)
+            .ok_or_else(|| fault("目标账号无效"))?;
+        host::state_put(
+            &call.host,
+            "reauth-manager",
+            "ops-focus",
+            json!({"id":id,"expires":now()+120000}),
+            entry.map(|e| e.1),
+        )
+        .await?;
+        return Ok(json!({"ok":true}));
+    }
     manager.recover(&call.host).await?;
     if !call.request.query.is_empty()
         || call.payload.len()

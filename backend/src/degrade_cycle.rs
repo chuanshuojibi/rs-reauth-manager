@@ -1134,6 +1134,36 @@ async fn poll_recheck(
     Ok(())
 }
 
+/// 运维视图只返回任务进度，不读取工作区选项、日志或授权材料
+pub async fn ops_summary(host: &HostClient, offset: usize) -> Result<Value, PluginFault> {
+    let (index, _) = load_index(host).await?;
+    let (queue, _) = crate::host::load(host).await?;
+    let mut ids: BTreeSet<_> = index.account_ids.iter().collect();
+    ids.extend(queue.jobs.iter().map(|j| &j.account_id));
+    let total = ids.len();
+    let mut items = Vec::new();
+    for id in ids.into_iter().skip(offset).take(100) {
+        let latest = queue
+            .jobs
+            .iter()
+            .filter(|j| j.account_id == *id && j.kind == "reauth")
+            .max_by_key(|j| (j.active(), j.finished_at.or(j.started_at)));
+        let mut row = json!({"id":id,"status":latest.map(|j|&j.status),"at":latest.and_then(|j|j.finished_at.or(j.started_at)),
+            "busy":queue.jobs.iter().any(|j|j.account_id==*id && j.active())});
+        if index.account_ids.contains(id)
+            && let (Some(c), _) = load_account(host, id).await?
+        {
+            row["cycle"] = json!(c.state);
+            row["until"] = json!(c.cooldown_until);
+            if c.state.is_active() {
+                row["busy"] = json!(true);
+            }
+        }
+        items.push(row);
+    }
+    Ok(json!({"version":1,"at":now(),"total":total,"items":items}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
