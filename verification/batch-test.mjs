@@ -102,9 +102,13 @@ try {
   let state = await mount()
   const jobReads = () => calls.filter(call => call.path === 'api/jobs').length
   const initialReads = jobReads()
+  const beforeHide = calls.length
   document.hidden = true
   document.dispatchEvent(new Event('visibilitychange'))
   await flush()
+  await new Promise(resolve => setTimeout(resolve, 3200))
+  assert.equal(calls.length, beforeHide)
+  check('An idle hidden tab sends no requests across the polling interval')
   assert.equal(jobReads(), initialReads)
   document.hidden = false
   document.dispatchEvent(new Event('visibilitychange'))

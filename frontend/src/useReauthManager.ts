@@ -14,7 +14,7 @@ export function useReauthManager() {
   const showLogout = ref(false), logoutTargets = ref<Account[]>([])
   const showConfirm = ref(false), targets = ref<Account[]>([])
   const batchId = ref<string | null>(null), batchJobs = ref<Job[]>([])
-  let timer: ReturnType<typeof setTimeout> | undefined, destroyed = false, polling = false
+  let timer: ReturnType<typeof setTimeout> | undefined, destroyed = false, polling = false, mounted = false
   const byAccount = computed(() => new Map(jobs.value.map(j => [j.accountId, j])))
   const batchByAccount = computed(() => new Map(batchJobs.value.map(j => [j.accountId, j])))
   const jobOf = (a: Account) => byAccount.value.get(a.id)
@@ -184,20 +184,22 @@ export function useReauthManager() {
     } finally { busy.value = false }
   }
   async function cancel(job?: Job) { busy.value = true; error.value = ''; try { receiveJobs((await api.cancel(job?.requestId || null)).jobs) } catch (e) { error.value = (e as Error).message } finally { busy.value = false } }
+  function idleHidden() { return document.hidden && !active.value }
   async function poll() {
-    if (destroyed || polling) return
+    if (destroyed || polling || idleHidden()) return
     polling = true
     try {
       if (busy.value || loading.value) return
-      // 后台继续推进队列，空闲时延后刷新隐藏页面
+      // 隐藏且空闲时由宿主维护回调负责，页面只跟踪进行中的任务。
       if (enabled.value) await api.tick()
-      if (destroyed || busy.value || loading.value || (document.hidden && !active.value)) return
-      if (await refreshJobs()) accounts.value = (await api.accounts()).accounts
+      if (destroyed || busy.value || loading.value || idleHidden()) return
+      if (await refreshJobs() && !destroyed) accounts.value = (await api.accounts()).accounts
     } catch (e) { error.value = (e as Error).message }
-    finally { polling = false; if (!destroyed) timer = setTimeout(poll, 3000) }
+    finally { polling = false; if (!destroyed && !idleHidden()) timer = setTimeout(poll, 3000) }
   }
   function onVisibility() {
-    if (!document.hidden && !loading.value && !polling) {
+    if (idleHidden()) { clearTimeout(timer); return }
+    if (!document.hidden && mounted && !polling) {
       clearTimeout(timer)
       void poll()
     }
@@ -205,8 +207,11 @@ export function useReauthManager() {
   onMounted(async () => {
     document.addEventListener('visibilitychange', onVisibility)
     await load()
+    if (destroyed) return
     const focus = await request('GET', 'api/ops-focus').catch(() => null)
+    if (destroyed) return
     if (isRecord(focus) && typeof focus.id === 'string' && !search.value && accounts.value.some(a => a.id === focus.id)) search.value = focus.id
+    mounted = true
     await poll()
   })
   onUnmounted(() => { destroyed = true; document.removeEventListener('visibilitychange', onVisibility); clearTimeout(timer) })
