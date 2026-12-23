@@ -3,7 +3,7 @@
   "publisher": "personal",
   "name": "reauth-manager",
   "displayName": "账号重新授权",
-  "version": "0.14.41",
+  "version": "0.14.42",
   "description": "按分组管理重新授权与退出所有登录，支持自动授权、账号导入及邮箱换绑",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.68.0-rc.0, <3.69.0" },
