@@ -121,6 +121,7 @@ try {
     await directReauth.click()
     const reauthDialog = scope.getByRole('dialog', { name: '确认重新授权', exact: true })
     await reauthDialog.getByRole('button', { name: '取消', exact: true }).click()
+    await reauthDialog.waitFor({ state: "hidden" })
     assert.equal(await child.evaluate(() => window.__calls.filter(c => c.path === 'api/submit').length), 0)
     for (const scheme of ['dark', 'light']) {
       const colors = await child.evaluate(({ scheme, tokens }) => {
@@ -145,14 +146,14 @@ try {
       await scope.getByRole('option', { name: label, exact: true }).click()
     }
     await chooseGroup('测试组（1）')
-    assert.equal(await scope.getByText('fixture@example.com', { exact: true }).count(), 1)
-    assert.equal(await scope.getByText('second@example.com', { exact: true }).count(), 0)
+    assert.equal(await scope.locator(".identity-text").getByText('fixture@example.com', { exact: true }).count(), 1)
+    assert.equal(await scope.locator(".identity-text").getByText('second@example.com', { exact: true }).count(), 0)
     await chooseGroup('共享组（2）')
-    assert.equal(await scope.getByText('fixture@example.com', { exact: true }).count(), 1)
-    assert.equal(await scope.getByText('second@example.com', { exact: true }).count(), 1)
+    assert.equal(await scope.locator(".identity-text").getByText('fixture@example.com', { exact: true }).count(), 1)
+    assert.equal(await scope.locator(".identity-text").getByText('second@example.com', { exact: true }).count(), 1)
     await chooseGroup('未分组（1）')
-    assert.equal(await scope.getByText('ungrouped@example.com', { exact: true }).count(), 1)
-    assert.equal(await scope.getByText('fixture@example.com', { exact: true }).count(), 0)
+    assert.equal(await scope.locator(".identity-text").getByText('ungrouped@example.com', { exact: true }).count(), 1)
+    assert.equal(await scope.locator(".identity-text").getByText('fixture@example.com', { exact: true }).count(), 0)
     await chooseGroup('全部分组（3）')
     const logoutButton = scope.getByRole('button', { name: '退出所有登录 fixture@example.com', exact: true })
     await logoutButton.click()

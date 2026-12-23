@@ -134,3 +134,11 @@ h2, h3 { margin: 0; }
   .form-grid { grid-template-columns: minmax(0, 1fr); } .import-result time { margin-left: 0; }
   .commands { justify-content: flex-start; }
 }
+
+.selection-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 600px) {
+  .toolbar { width: 100%; min-width: 0; gap: 8px; }
+  .toolbar > .search { flex: 1 1 100%; min-width: 0; }
+  .toolbar > [class*="filter"] { min-width: 0; flex: 1 1 42%; }
+  .selection-count { font-size: var(--z-font-size-sm); }
+}

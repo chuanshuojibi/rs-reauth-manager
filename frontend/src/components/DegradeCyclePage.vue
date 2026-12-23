@@ -55,7 +55,7 @@ function countdown(until: number | null): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`
 }
 
-// ZInput 的 model 是 string，数字字段用 computed 代理转换（与 AutomationPage 一致）。
+// ZInput 的 model 是 string，数字字段用 computed 代理转换（与 AutomationPage 一致）
 const numberField = (key: 'cooldownHours' | 'maxRecheckRetries' | 'maxRounds') => computed({
   get: () => String(config.value[key]),
   set: (value: string) => { config.value[key] = Number(value) },
@@ -64,7 +64,7 @@ const cooldownHours = numberField('cooldownHours')
 const maxRecheckRetries = numberField('maxRecheckRetries')
 const maxRounds = numberField('maxRounds')
 
-// 分组下拉：显示分组名、存 ID；已保存的旧 ID 不在列表中时保留为一项，不静默清空。
+// 分组下拉：显示分组名、存 ID，已保存的旧 ID 不在列表中时保留为一项，不静默清空
 const groupOptions = (emptyLabel: string, current: string) => {
   const options = [{ value: '', label: emptyLabel }, ...groups.value.map(g => ({ value: g.id, label: g.name }))]
   if (current && !options.some(o => o.value === current)) options.push({ value: current, label: `已保存的分组（${current}）` })

@@ -157,7 +157,7 @@ pub async fn admin(
 }
 
 /// 宿主账号分组列表（id + name），供降智闭环页下拉选择分组，
-/// 免得用户手填界面上看不到的内部分组 ID。
+/// 免得用户手填界面上看不到的内部分组 ID
 pub async fn account_groups(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
     let mut result = Vec::new();
     let mut seen = std::collections::BTreeSet::new();

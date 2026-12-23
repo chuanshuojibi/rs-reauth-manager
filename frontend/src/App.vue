@@ -28,7 +28,7 @@ import { api } from './api'
 import type { Account } from './types'
 
 const section = ref<'accounts' | 'config' | 'import' | 'email' | 'degrade'>('accounts')
-const { accounts, jobs, blockedAccountIds, selected, loading, busy, enabled, error, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageSelected, pageIndeterminate, loaded, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback } = useReauthManager()
+const { selectedIds, accounts, jobs, blockedAccountIds, selected, loading, busy, enabled, error, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageSelected, pageIndeterminate, loaded, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback } = useReauthManager()
 const logRequestId = ref('')
 const logJob = computed(() => jobs.value.find(job => job.requestId === logRequestId.value))
 const showLogs = computed({ get: () => !!logRequestId.value, set: value => { if (!value) logRequestId.value = '' } })
@@ -113,11 +113,12 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
           <ZSelect v-model="group" class="filter group-filter" :options="groupOptions" aria-label="账号分组筛选" />
           <ZSelect v-model="plan" class="filter" :options="planOptions" aria-label="会员标识筛选" />
           <ZSelect v-model="filter" class="filter" :options="statusOptions" aria-label="状态筛选" />
+          <ZButton v-if="search || group !== 'all' || plan !== 'all' || filter !== 'all'" size="small" @click="search = ''; group = plan = filter = 'all'">清除筛选</ZButton>
           <ZIconButton class="refresh" title="读取最新账号" aria-label="读取最新账号" :disabled="loading || busy" @click="load"><RefreshCw :size="17" :class="{ spin: loading }" /></ZIconButton>
         </div>
         <div class="selection" :class="{ 'has-selection': chosenLogout.length }">
           <ZCheckbox :model-value="pageSelected" :indeterminate="pageIndeterminate" :disabled="!enabled || !pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
-          <span class="selection-count">已选 {{ chosenLogout.length }} / {{ filtered.length }} 个账号</span>
+          <span class="selection-count" role="status">已选 {{ selected.length }} 个 · 匹配 {{ filtered.length }} 个</span>
           <ZIconButton v-if="selected.length" size="small" title="清空选择" aria-label="清空选择" @click="selected = []"><X :size="14" /></ZIconButton>
           <div class="commands">
             <ZButton v-if="active" :disabled="busy" @click="cancel()"><template #icon><Square :size="14" /></template>停止队列</ZButton>
@@ -127,7 +128,7 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
         </div>
         <Notice v-if="error" tone="danger" dismissible role="alert" @dismiss="error = ''">{{ error }}</Notice>
         <ZTable :columns="columns" :data="visible" :row-key="a => a.id" :loading="loading && !accounts.length" :empty-text="loading ? '正在读取账号' : '没有匹配的 OAuth 账号'">
-          <template #select="{ row }"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="!enabled || (!ready(row) && !logoutReady(row)) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="selectOne(row.id, $event)" /></template>
+          <template #select="{ row }"><ZCheckbox :model-value="selectedIds.has(row.id)" :disabled="!enabled || (!ready(row) && !logoutReady(row)) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="selectOne(row.id, $event)" /></template>
           <template #identity="{ row }">
             <div class="identity" :title="`${row.name}\n${row.id}`">
               <span class="avatar" :class="{ green: row.planType === 'team' }">{{ (row.email || row.name).slice(0, 1).toUpperCase() }}</span>

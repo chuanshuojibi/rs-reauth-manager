@@ -190,10 +190,7 @@ pub fn message(output: &Value, fallback: &str) -> String {
 fn is_safe_upstream_code(code: &str) -> bool {
     // 只接受严格枚举形态的短 token，避免上游正文或敏感内容进入任务历史
     (3..=48).contains(&code.len())
-        && code
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase())
+        && code.chars().next().is_some_and(|c| c.is_ascii_lowercase())
         && code
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))

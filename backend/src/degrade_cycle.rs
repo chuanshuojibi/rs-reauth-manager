@@ -1,5 +1,5 @@
 //! 降智闭环联动状态机：退登冷却（默认 50 小时）→ 自动重登（保持停用）→ 复检（正常启用归位 / 降智再入冷却）
-//! 使用独立命名空间 `degrade-state` 分片持久化，避免挤压 `reauth-manager/queue` 的 256 KiB 配额。
+//! 使用独立命名空间 `degrade-state` 分片持久化，避免挤压 `reauth-manager/queue` 的 256 KiB 配额
 
 use crate::{
     Job, Queue, detail,
@@ -67,15 +67,15 @@ impl CycleState {
 pub struct DegradeConfig {
     pub enabled: bool,
     pub cooldown_hours: u64,
-    /// 方案 A（推荐）：cpr-jzjc 移入的降智目标分组 ID，作为松耦合信号槽。
+    /// 方案 A（推荐）：cpr-jzjc 移入的降智目标分组 ID，作为松耦合信号槽
     pub degraded_group_id: String,
-    /// 复检恢复正常后移回的分组 ID（留空则不调整分组）。
+    /// 复检恢复正常后移回的分组 ID（留空则不调整分组）
     pub normal_group_id: String,
-    /// 跨插件调用 cpr-jzjc 管理路由的前缀（若宿主允许）。
+    /// 跨插件调用 cpr-jzjc 管理路由的前缀（若宿主允许）
     pub jzjc_plugin_id: String,
-    /// 单轮复检失败/inconclusive 最大重试次数。
+    /// 单轮复检失败/inconclusive 最大重试次数
     pub max_recheck_retries: u8,
-    /// 连续降智多少轮后转为人工核对（0 表示不限制，持续循环）。
+    /// 连续降智多少轮后转为人工核对（0 表示不限制，持续循环）
     pub max_rounds: u32,
 }
 
@@ -174,11 +174,11 @@ pub struct AccountCycle {
     pub last_error: Option<String>,
     pub updated_at: u64,
     pub seen_source_job_ids: Vec<String>,
-    /// 账号当前是否已被分组扫描观察到位于降智分组（信号已消费，避免恢复后仍在组内被反复触发）。
+    /// 账号当前是否已被分组扫描观察到位于降智分组（信号已消费，避免恢复后仍在组内被反复触发）
     #[serde(default)]
     pub group_signal_active: bool,
     /// 手动取消/强制启用时抑制的来源 job，存量扫描不会把同一 job 反复拉回；
-    /// 出现新的降智 job 时不受影响。
+    /// 出现新的降智 job 时不受影响
     #[serde(default)]
     pub suppressed_source_job_id: Option<String>,
     pub timeline: Vec<TimelineEvent>,
@@ -419,7 +419,7 @@ pub async fn list_response(host: &HostClient) -> Result<Value, PluginFault> {
         }
     }
     cycles.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-    // 分组列表供前端下拉选择；拉取失败不阻断闭环状态展示。
+    // 分组列表供前端下拉选择；拉取失败不阻断闭环状态展示
     let groups = account_groups(host).await.unwrap_or_default();
     Ok(json!({
         "config": config,
@@ -444,7 +444,7 @@ fn resolve_group(groups: &[Value], value: &str) -> Result<String, PluginFault> {
 pub async fn update_config(host: &HostClient, payload: &[u8]) -> Result<Value, PluginFault> {
     let mut cfg: DegradeConfig =
         serde_json::from_slice(payload).map_err(|_| fault("降智闭环配置请求格式无效"))?;
-    // 容错：分组字段若填的是分组名而非 ID，唯一匹配时解析成 ID。
+    // 容错：分组字段若填的是分组名而非 ID，唯一匹配时解析成 ID
     if (!cfg.degraded_group_id.is_empty() || !cfg.normal_group_id.is_empty())
         && let Ok(groups) = account_groups(host).await
     {
@@ -454,7 +454,7 @@ pub async fn update_config(host: &HostClient, payload: &[u8]) -> Result<Value, P
     cfg.validate()?;
     let (_, version) = load_config(host).await?;
     save_config(host, &cfg, version).await?;
-    // 保存/开启闭环时立即扫描存量已降智账号纳入（失败不阻断保存，tick 会重试）。
+    // 保存/开启闭环时立即扫描存量已降智账号纳入（失败不阻断保存，tick 会重试）
     let imported = if cfg.enabled {
         import_existing_degraded(host, &cfg).await.unwrap_or(0)
     } else {
@@ -463,8 +463,8 @@ pub async fn update_config(host: &HostClient, payload: &[u8]) -> Result<Value, P
     Ok(json!({ "config": cfg, "imported": imported }))
 }
 
-/// 从 cpr-jzjc 任务列表挑出每个账号最新一条已完成判定，返回仍为降智的候选。
-/// 最新判定已恢复（no_match 等）的账号不在候选内，避免老 job 误触发。
+/// 从 cpr-jzjc 任务列表挑出每个账号最新一条已完成判定，返回仍为降智的候选
+/// 最新判定已恢复（no_match 等）的账号不在候选内，避免老 job 误触发
 fn latest_degraded_candidates(jobs: &[Value]) -> Vec<(String, String, u64)> {
     let mut latest: std::collections::BTreeMap<String, (u64, String, String)> =
         std::collections::BTreeMap::new();
@@ -504,7 +504,7 @@ fn should_import_existing(
     enabled: bool,
     in_degraded_group: bool,
 ) -> bool {
-    // 已启用且不在降智分组：视为已恢复/人工处理，不误纳入。
+    // 已启用且不在降智分组：视为已恢复/人工处理，不误纳入
     if enabled && !in_degraded_group {
         return false;
     }
@@ -519,7 +519,7 @@ fn should_import_existing(
 }
 
 /// 存量纳入：轮询 cpr-jzjc jobs，把闭环开启前就已确认降智、已被停用或
-/// 移入降智分组的账号纳入退登冷却。自动 tick 与手动按钮共用。
+/// 移入降智分组的账号纳入退登冷却。自动 tick 与手动按钮共用
 pub async fn import_existing_degraded(
     host: &HostClient,
     cfg: &DegradeConfig,
@@ -698,7 +698,7 @@ async fn enqueue_job(
     crate::host::save(host, &queue, version).await
 }
 
-/// 当队列中的闭环退登或闭环重登任务结束时由 `Manager::tick()` 回调。
+/// 当队列中的闭环退登或闭环重登任务结束时由 `Manager::tick()` 回调
 pub async fn on_job_finished(host: &HostClient, job: &Job) -> Result<(), PluginFault> {
     if !is_degrade_logout_job(job) && !is_degrade_reauth_job(job) {
         return Ok(());
@@ -841,7 +841,7 @@ pub async fn handle_action(host: &HostClient, payload: &[u8]) -> Result<Value, P
     Ok(json!({ "cycle": cycle }))
 }
 
-/// 由 `Manager::tick()` 周期性调用：推进分组扫描、冷却到期触发与复检轮询。
+/// 由 `Manager::tick()` 周期性调用：推进分组扫描、冷却到期触发与复检轮询
 pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
     if !queue.enabled {
         return Ok(());
@@ -851,7 +851,7 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
         return Ok(());
     }
     let time = now();
-    // 每分钟一轮发现扫描：方案 A 分组信号 + 存量已降智账号导入。
+    // 每分钟一轮发现扫描：方案 A 分组信号 + 存量已降智账号导入
     let mut minute_scan = false;
     {
         let (mut index, index_ver) = load_index(host).await?;
@@ -866,7 +866,7 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
             {
                 // 只在「新进入降智分组」的跳变时触发：恢复/取消后仍留在组内的账号
                 // 信号已消费（group_signal_active），不会被每轮扫描反复退登；
-                // 离开分组后清除标记，再次被移入时重新触发。
+                // 离开分组后清除标记，再次被移入时重新触发
                 let mut in_group: BTreeSet<String> = BTreeSet::new();
                 for a in accounts {
                     let Some(id) = a["id"].as_str() else { continue };
@@ -920,7 +920,7 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
         };
         match cycle.state {
             // 入队失败（账号已有进行中任务）或回调丢失时自愈：任务已结束则重放回调，
-            // 任务不存在则重新入队，避免永久卡在 logging_out / reauthing。
+            // 任务不存在则重新入队，避免永久卡在 logging_out / reauthing
             CycleState::LoggingOut | CycleState::Reauthing => {
                 let (request_id, kind) = if cycle.state == CycleState::LoggingOut {
                     (cycle.logout_request_id.clone(), "logout")
@@ -946,9 +946,9 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
                 if !due && !minute_scan {
                     continue;
                 }
-                // 尊重人工覆盖：若管理员已手动启用账号，结束本轮闭环。
+                // 尊重人工覆盖：若管理员已手动启用账号，结束本轮闭环
                 // 冷却未到期时也每分钟检查一次，避免账号已被手动启用
-                // 却还挂着「冷却中」直到到期才发现；不自动再停用。
+                // 却还挂着「冷却中」直到到期才发现；不自动再停用
                 if let Ok(account) = detail(host, &id).await
                     && account["enabled"] == true
                 {
@@ -980,7 +980,7 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
                 let _ = enqueue_job(host, &reauth_req, &cycle.account_id, "reauth").await;
             }
             CycleState::Rechecking => {
-                // 超时判断须覆盖「复检任务始终提交不出去」的情况，否则无限重试。
+                // 超时判断须覆盖「复检任务始终提交不出去」的情况，否则无限重试
                 if time.saturating_sub(cycle.recheck_started_at.unwrap_or(time))
                     > DEFAULT_RECHECK_TIMEOUT_MS
                 {
@@ -1030,7 +1030,7 @@ async fn trigger_recheck(
     let body = json!({
         "accountIds": [&cycle.account_id],
         "requestId": req_id,
-        // 闭环重登后账号保持停用，复检须允许检测停用账号（jzjc 侧 opt-in 字段）。
+        // 闭环重登后账号保持停用，复检须允许检测停用账号（jzjc 侧 opt-in 字段）
         "allowDisabled": true,
     });
     match admin(host, "POST", &path, Some(body)).await {
