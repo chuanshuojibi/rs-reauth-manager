@@ -555,7 +555,7 @@ impl Manager {
         if self.email_change.is_some() {
             return Ok(());
         }
-        let (mut queue, version) = host::load(host).await?;
+        let (mut queue, mut version) = host::load(host).await?;
         self.imports
             .retain(|id, _| queue.jobs.iter().any(|j| j.request_id == *id && j.active()));
         if !queue.enabled {
@@ -563,14 +563,21 @@ impl Manager {
         }
         if self.worker.is_none() {
             let _ = degrade_cycle::tick(host, &queue).await;
+            // 闭环 tick 可能已入队并保存队列，必须同步最新 version，
+            // 否则下面 start_queued 用旧 expected_version 保存会冲突，
+            // 排队任务永远启动不了（第二个退登任务卡在「退登中」）。
             let refreshed = host::load(host).await?;
             queue = refreshed.0;
+            version = refreshed.1;
         }
-        if self.worker.is_none() && automation::scan(host, &mut queue).await? {
-            host::save(host, &queue, version).await?;
-            let loaded = host::load(host).await?;
-            queue = loaded.0;
-            return self.start_queued(host, queue, loaded.1).await;
+        if self.worker.is_none() {
+            // 自动扫描失败不能阻断已排队任务的启动：扫描下轮重试，
+            // 队列里已有的任务（手动/闭环入队）照常串行启动。
+            if let Ok(true) = automation::scan(host, &mut queue).await {
+                host::save(host, &queue, version).await?;
+                let loaded = host::load(host).await?;
+                return self.start_queued(host, loaded.0, loaded.1).await;
+            }
         }
         if let Some(current) = self.worker.as_mut()
             && queue
@@ -801,6 +808,13 @@ impl Manager {
                 host::save(host, &queue, version).await?;
             }
             let _ = degrade_cycle::on_job_finished(host, &finished_clone).await;
+            if self.worker.is_none() {
+                // 本轮任务已结束：立刻串行启动下一个排队任务，
+                // 不等下一轮 RECONCILE（间隔内状态机会一直显示「退登中」）。
+                // 保存后 version 已变化，重新加载再启动。
+                let loaded = host::load(host).await?;
+                return self.start_queued(host, loaded.0, loaded.1).await;
+            }
             return Ok(());
         }
         self.start_queued(host, queue, version).await
@@ -826,6 +840,7 @@ impl Manager {
                     .auto_attempts
                     .insert(job.account_id.clone(), automation::Attempt::BLOCK);
             }
+            let request_id = queue.jobs[position].request_id.clone();
             // 凭据发送前先持久化意图，中断任务不自动恢复
             host::save(host, &queue, version).await?;
             let result=async {
@@ -865,13 +880,25 @@ impl Manager {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => {
                     let (mut latest, version) = host::load(host).await?;
-                    let status = if latest.jobs[position].kind == "logout" {
-                        "review"
-                    } else {
-                        "failed"
-                    };
-                    latest.jobs[position].finish(status, &error.message);
+                    // 按 request_id 定位：重载后下标可能已变化，
+                    // 按旧下标会误伤其他任务并让本任务永远 running。
+                    if let Some(job) = latest
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.request_id == request_id)
+                    {
+                        let status = if job.kind == "logout" {
+                            "review"
+                        } else {
+                            "failed"
+                        };
+                        job.finish(status, &error.message);
+                    }
                     host::save(host, &latest, version).await?;
+                    // 启动失败的任务已终结，立刻尝试下一个排队任务，
+                    // 避免一个坏任务堵住整个队列（含闭环退登）。
+                    let loaded = host::load(host).await?;
+                    return Box::pin(self.start_queued(host, loaded.0, loaded.1)).await;
                 }
             }
         }

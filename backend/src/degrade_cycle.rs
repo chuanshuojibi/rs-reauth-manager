@@ -852,9 +852,11 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
     }
     let time = now();
     // 每分钟一轮发现扫描：方案 A 分组信号 + 存量已降智账号导入。
+    let mut minute_scan = false;
     {
         let (mut index, index_ver) = load_index(host).await?;
         if time.saturating_sub(index.last_group_scan_at) >= 60_000 {
+            minute_scan = true;
             index.last_group_scan_at = time;
             let _ = save_index(host, &index, index_ver).await;
             let _ = import_existing_degraded(host, &cfg).await;
@@ -941,10 +943,12 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
             }
             CycleState::Cooling => {
                 let due = cycle.cooldown_until.is_some_and(|until| time >= until);
-                if !due {
+                if !due && !minute_scan {
                     continue;
                 }
-                // 尊重人工覆盖：若管理员已手动启用账号，结束本轮闭环
+                // 尊重人工覆盖：若管理员已手动启用账号，结束本轮闭环。
+                // 冷却未到期时也每分钟检查一次，避免账号已被手动启用
+                // 却还挂着「冷却中」直到到期才发现；不自动再停用。
                 if let Ok(account) = detail(host, &id).await
                     && account["enabled"] == true
                 {
@@ -955,6 +959,9 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
                         "检测到账号已被手动启用，终止冷却闭环",
                     );
                     let _ = save_account(host, &cycle, version).await;
+                    continue;
+                }
+                if !due {
                     continue;
                 }
                 let reauth_req = format!(
