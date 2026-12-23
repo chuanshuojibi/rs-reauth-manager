@@ -155,3 +155,38 @@ pub async fn admin(
         .cloned()
         .ok_or_else(|| fault("宿主响应缺少数据"))
 }
+
+/// 宿主账号分组列表（id + name），供降智闭环页下拉选择分组，
+/// 免得用户手填界面上看不到的内部分组 ID。
+pub async fn account_groups(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
+    let mut result = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for page in 1..=1000 {
+        let data = admin(
+            host,
+            "GET",
+            &format!("/api/admin/account-groups/options?page={page}&pageSize=200"),
+            None,
+        )
+        .await?;
+        let items = data["items"]
+            .as_array()
+            .ok_or_else(|| fault("分组列表缺少items"))?;
+        for item in items {
+            let (Some(id), Some(name)) = (item["id"].as_str(), item["name"].as_str()) else {
+                continue;
+            };
+            if seen.insert(id.to_owned()) {
+                result.push(json!({ "id": id, "name": name }));
+            }
+        }
+        if items.len() < 200
+            || data["page"]["totalPages"]
+                .as_u64()
+                .is_some_and(|total| page >= total)
+        {
+            return Ok(result);
+        }
+    }
+    Err(fault("分组数量过多"))
+}

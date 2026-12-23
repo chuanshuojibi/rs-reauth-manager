@@ -317,6 +317,7 @@ fn registration() -> ManagementRegistration {
             ("POST", "api/degrade-config"),
             ("POST", "api/degrade-event"),
             ("POST", "api/degrade-action"),
+            ("POST", "api/degrade-import"),
         ]
         .into_iter()
         .map(|(m, p)| ManagementRoute {
@@ -938,6 +939,9 @@ async fn handle(
     }
     if call.request.path == "api/degrade-action" {
         return degrade_cycle::handle_action(&call.host, &call.payload).await;
+    }
+    if call.request.path == "api/degrade-import" {
+        return degrade_cycle::handle_import(&call.host, &call.payload).await;
     }
     if [
         "api/email-code",

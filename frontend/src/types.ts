@@ -41,6 +41,7 @@ export interface EmailChangeRecord {
 }
 export type DegradeCycleState = 'normal' | 'logging_out' | 'cooling' | 'reauthing' | 'rechecking' | 'review' | 'cancelled'
 export type DegradeManualAction = 'trigger_now' | 'retry_logout' | 'cancel' | 'force_enable'
+export interface GroupOption { id: string; name: string }
 export interface DegradeConfig {
   enabled: boolean; cooldownHours: number; degradedGroupId: string; normalGroupId: string
   jzjcPluginId: string; maxRecheckRetries: number; maxRounds: number

@@ -3,7 +3,7 @@
 
 use crate::{
     Job, Queue, detail,
-    host::{admin, fault, now, state_get, state_put},
+    host::{account_groups, admin, fault, now, state_get, state_put},
     require_idle, rows,
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
@@ -177,6 +177,10 @@ pub struct AccountCycle {
     /// 账号当前是否已被分组扫描观察到位于降智分组（信号已消费，避免恢复后仍在组内被反复触发）。
     #[serde(default)]
     pub group_signal_active: bool,
+    /// 手动取消/强制启用时抑制的来源 job，存量扫描不会把同一 job 反复拉回；
+    /// 出现新的降智 job 时不受影响。
+    #[serde(default)]
+    pub suppressed_source_job_id: Option<String>,
     pub timeline: Vec<TimelineEvent>,
 }
 
@@ -205,6 +209,7 @@ impl Default for AccountCycle {
             updated_at: 0,
             seen_source_job_ids: vec![],
             group_signal_active: false,
+            suppressed_source_job_id: None,
             timeline: vec![],
         }
     }
@@ -414,20 +419,168 @@ pub async fn list_response(host: &HostClient) -> Result<Value, PluginFault> {
         }
     }
     cycles.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    // 分组列表供前端下拉选择；拉取失败不阻断闭环状态展示。
+    let groups = account_groups(host).await.unwrap_or_default();
     Ok(json!({
         "config": config,
         "cycles": cycles,
+        "groups": groups,
         "now": now(),
     }))
 }
 
+fn resolve_group(groups: &[Value], value: &str) -> Result<String, PluginFault> {
+    if value.is_empty() || groups.iter().any(|g| g["id"].as_str() == Some(value)) {
+        return Ok(value.to_owned());
+    }
+    let mut matches = groups.iter().filter(|g| g["name"].as_str() == Some(value));
+    match (matches.next(), matches.next()) {
+        (Some(g), None) => Ok(g["id"].as_str().unwrap_or(value).to_owned()),
+        (Some(_), Some(_)) => Err(fault("存在同名分组，请在下拉列表中选择")),
+        _ => Ok(value.to_owned()),
+    }
+}
+
 pub async fn update_config(host: &HostClient, payload: &[u8]) -> Result<Value, PluginFault> {
-    let cfg: DegradeConfig =
+    let mut cfg: DegradeConfig =
         serde_json::from_slice(payload).map_err(|_| fault("降智闭环配置请求格式无效"))?;
+    // 容错：分组字段若填的是分组名而非 ID，唯一匹配时解析成 ID。
+    if (!cfg.degraded_group_id.is_empty() || !cfg.normal_group_id.is_empty())
+        && let Ok(groups) = account_groups(host).await
+    {
+        cfg.degraded_group_id = resolve_group(&groups, &cfg.degraded_group_id)?;
+        cfg.normal_group_id = resolve_group(&groups, &cfg.normal_group_id)?;
+    }
     cfg.validate()?;
     let (_, version) = load_config(host).await?;
     save_config(host, &cfg, version).await?;
-    Ok(json!({ "config": cfg }))
+    // 保存/开启闭环时立即扫描存量已降智账号纳入（失败不阻断保存，tick 会重试）。
+    let imported = if cfg.enabled {
+        import_existing_degraded(host, &cfg).await.unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(json!({ "config": cfg, "imported": imported }))
+}
+
+/// 从 cpr-jzjc 任务列表挑出每个账号最新一条已完成判定，返回仍为降智的候选。
+/// 最新判定已恢复（no_match 等）的账号不在候选内，避免老 job 误触发。
+fn latest_degraded_candidates(jobs: &[Value]) -> Vec<(String, String, u64)> {
+    let mut latest: std::collections::BTreeMap<String, (u64, String, String)> =
+        std::collections::BTreeMap::new();
+    for job in jobs {
+        if job["status"].as_str() != Some("completed") {
+            continue;
+        }
+        let (Some(account_id), Some(job_id)) = (job["accountId"].as_str(), job["id"].as_str())
+        else {
+            continue;
+        };
+        let at = job["finishedAt"]
+            .as_u64()
+            .unwrap_or_else(|| job["createdAt"].as_u64().unwrap_or(0));
+        let entry =
+            latest
+                .entry(account_id.to_owned())
+                .or_insert((0, String::new(), String::new()));
+        if at >= entry.0 {
+            *entry = (
+                at,
+                job_id.to_owned(),
+                job["verdict"].as_str().unwrap_or_default().to_owned(),
+            );
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|(_, (_, _, verdict))| verdict == "degraded")
+        .map(|(account_id, (at, job_id, _))| (account_id, job_id, at))
+        .collect()
+}
+
+fn should_import_existing(
+    cycle: Option<&AccountCycle>,
+    job_id: &str,
+    enabled: bool,
+    in_degraded_group: bool,
+) -> bool {
+    // 已启用且不在降智分组：视为已恢复/人工处理，不误纳入。
+    if enabled && !in_degraded_group {
+        return false;
+    }
+    match cycle {
+        None => true,
+        Some(c) => {
+            !c.state.blocks_auto_reauth()
+                && !c.seen_source_job_ids.iter().any(|id| id == job_id)
+                && c.suppressed_source_job_id.as_deref() != Some(job_id)
+        }
+    }
+}
+
+/// 存量纳入：轮询 cpr-jzjc jobs，把闭环开启前就已确认降智、已被停用或
+/// 移入降智分组的账号纳入退登冷却。自动 tick 与手动按钮共用。
+pub async fn import_existing_degraded(
+    host: &HostClient,
+    cfg: &DegradeConfig,
+) -> Result<usize, PluginFault> {
+    let path = format!(
+        "/api/admin/plugins/{}/management/api/jobs",
+        cfg.jzjc_plugin_id
+    );
+    let data = admin(host, "GET", &path, None).await?;
+    let Some(jobs) = data["jobs"].as_array() else {
+        return Ok(0);
+    };
+    let candidates = latest_degraded_candidates(jobs);
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let accounts = rows(host).await?;
+    let mut imported = 0;
+    for (account_id, job_id, detected_at) in candidates {
+        if !valid_id(&account_id) {
+            continue;
+        }
+        let account = accounts["accounts"]
+            .as_array()
+            .and_then(|list| list.iter().find(|a| a["id"].as_str() == Some(&account_id)));
+        let Some(account) = account else { continue };
+        let enabled = account["enabled"] == true;
+        let in_degraded_group = !cfg.degraded_group_id.is_empty()
+            && account["groups"].as_array().is_some_and(|gs| {
+                gs.iter()
+                    .any(|g| g["id"].as_str() == Some(&cfg.degraded_group_id))
+            });
+        let (existing, ver) = load_account(host, &account_id).await?;
+        if !should_import_existing(existing.as_ref(), &job_id, enabled, in_degraded_group) {
+            continue;
+        }
+        let mut cycle = existing.unwrap_or_else(|| AccountCycle::new(account_id.clone()));
+        cycle.push_event(
+            "existing_degraded_imported",
+            "存量导入：cpr-jzjc 最新判定仍为降智且账号已停用/在降智分组，纳入退登冷却闭环",
+        );
+        if start_logout_round(host, cfg, &mut cycle, ver, Some(job_id), detected_at)
+            .await
+            .is_ok()
+        {
+            imported += 1;
+        }
+    }
+    Ok(imported)
+}
+
+pub async fn handle_import(host: &HostClient, payload: &[u8]) -> Result<Value, PluginFault> {
+    if !payload.is_empty() {
+        let _: Value = serde_json::from_slice(payload).map_err(|_| fault("导入请求格式无效"))?;
+    }
+    let (cfg, _) = load_config(host).await?;
+    if !cfg.enabled {
+        return Err(fault("请先开启降智闭环再导入已降智账号"));
+    }
+    let imported = import_existing_degraded(host, &cfg).await?;
+    Ok(json!({ "imported": imported }))
 }
 
 pub async fn handle_event(host: &HostClient, payload: &[u8]) -> Result<Value, PluginFault> {
@@ -503,6 +656,9 @@ async fn start_logout_round(
     cycle.recheck_job_id = None;
     cycle.recheck_started_at = None;
     cycle.recheck_retries = 0;
+    if let Some(job_id) = &source_job_id {
+        cycle.remember_source_job(job_id);
+    }
     cycle.source_cpr_job_id = source_job_id;
     cycle.last_error = None;
     let logout_req = format!("degrade-logout-{}:{}", cycle.cycle_id, cycle.account_id);
@@ -660,6 +816,7 @@ pub async fn handle_action(host: &HostClient, payload: &[u8]) -> Result<Value, P
             enqueue_job(host, &logout_req, &cycle.account_id, "logout").await?;
         }
         DegradeManualAction::Cancel => {
+            cycle.suppressed_source_job_id = cycle.source_cpr_job_id.clone();
             cycle.state = CycleState::Cancelled;
             cycle.cooldown_until = None;
             cycle.last_error = None;
@@ -672,6 +829,7 @@ pub async fn handle_action(host: &HostClient, payload: &[u8]) -> Result<Value, P
                 body["groupIds"] = json!([cfg.normal_group_id]);
             }
             admin(host, "POST", "/api/admin/accounts/batch-update", Some(body)).await?;
+            cycle.suppressed_source_job_id = cycle.source_cpr_job_id.clone();
             cycle.state = CycleState::Normal;
             cycle.cooldown_until = None;
             cycle.last_verdict = Some("manual_override".into());
@@ -693,13 +851,15 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
         return Ok(());
     }
     let time = now();
-    // 方案 A：扫描降智信号分组，松耦合发现新降智账号
-    if !cfg.degraded_group_id.is_empty() {
+    // 每分钟一轮发现扫描：方案 A 分组信号 + 存量已降智账号导入。
+    {
         let (mut index, index_ver) = load_index(host).await?;
         if time.saturating_sub(index.last_group_scan_at) >= 60_000 {
             index.last_group_scan_at = time;
             let _ = save_index(host, &index, index_ver).await;
-            if let Ok(data) = rows(host).await
+            let _ = import_existing_degraded(host, &cfg).await;
+            if !cfg.degraded_group_id.is_empty()
+                && let Ok(data) = rows(host).await
                 && let Some(accounts) = data["accounts"].as_array()
             {
                 // 只在「新进入降智分组」的跳变时触发：恢复/取消后仍留在组内的账号
@@ -931,6 +1091,7 @@ async fn poll_recheck(
                 body["groupIds"] = json!([cfg.normal_group_id]);
             }
             admin(host, "POST", "/api/admin/accounts/batch-update", Some(body)).await?;
+            cycle.suppressed_source_job_id = cycle.source_cpr_job_id.clone();
             cycle.state = CycleState::Normal;
             cycle.total_recovered = cycle.total_recovered.saturating_add(1);
             cycle.cooldown_until = None;
@@ -1008,5 +1169,51 @@ mod tests {
         assert_eq!(cycle.timeline.len(), MAX_TIMELINE_ENTRIES);
         assert_eq!(cycle.timeline[0].event, "first");
         assert_eq!(cycle.timeline.last().unwrap().message, "event 199");
+    }
+    #[test]
+    fn group_name_resolves_to_id() {
+        let groups = vec![
+            json!({"id": "g-low", "name": "lowiq"}),
+            json!({"id": "g-plus", "name": "plus"}),
+            json!({"id": "g-dup", "name": "plus"}),
+        ];
+        assert_eq!(resolve_group(&groups, "").unwrap(), "");
+        assert_eq!(resolve_group(&groups, "g-low").unwrap(), "g-low");
+        assert_eq!(resolve_group(&groups, "lowiq").unwrap(), "g-low");
+        assert_eq!(resolve_group(&groups, "unknown").unwrap(), "unknown");
+        assert!(resolve_group(&groups, "plus").is_err());
+    }
+    #[test]
+    fn existing_degraded_import_decisions() {
+        let jobs = vec![
+            json!({"id":"j1","accountId":"a1","status":"completed","verdict":"degraded","finishedAt":100}),
+            json!({"id":"j2","accountId":"a2","status":"completed","verdict":"degraded","finishedAt":100}),
+            json!({"id":"j3","accountId":"a2","status":"completed","verdict":"no_match","finishedAt":200}),
+            json!({"id":"j4","accountId":"a3","status":"running","verdict":"degraded","finishedAt":300}),
+        ];
+        let candidates = latest_degraded_candidates(&jobs);
+        // a1 存量降智纳入；a2 最新已恢复不纳入；a3 未完成不纳入
+        assert_eq!(candidates, vec![("a1".to_string(), "j1".to_string(), 100)]);
+
+        // 无记录 + 已停用 -> 纳入；已启用且不在降智分组 -> 不纳入
+        assert!(should_import_existing(None, "j1", false, false));
+        assert!(!should_import_existing(None, "j1", true, false));
+        assert!(should_import_existing(None, "j1", true, true));
+
+        // 同一 sourceJobId 已处理 -> 不重复纳入
+        let mut cycle = AccountCycle::new("a1".into());
+        cycle.remember_source_job("j1");
+        assert!(!should_import_existing(Some(&cycle), "j1", false, false));
+
+        // 取消后抑制同一 job，存量扫描不反复拉回；新 job 不受影响
+        cycle.state = CycleState::Cancelled;
+        cycle.suppressed_source_job_id = Some("j1".into());
+        cycle.seen_source_job_ids.clear();
+        assert!(!should_import_existing(Some(&cycle), "j1", false, false));
+        assert!(should_import_existing(Some(&cycle), "j9", false, false));
+
+        // 闭环活跃态不重复纳入
+        cycle.state = CycleState::Cooling;
+        assert!(!should_import_existing(Some(&cycle), "j9", false, false));
     }
 }

@@ -1,4 +1,4 @@
-import type { SchedulingPolicy, EmailCodePolicy, AutomationConfig, ImportRequest, EmailChangeRequest, DegradeConfig, DegradeCycle, DegradeManualAction } from '../../types'
+import type { SchedulingPolicy, EmailCodePolicy, AutomationConfig, ImportRequest, EmailChangeRequest, DegradeConfig, DegradeCycle, DegradeManualAction, GroupOption } from '../../types'
 import { request } from '../request'
 import { parseAccounts, parseConfig, parseJobs, parseTick, parseOptions, parseEmailChanges, parseEmailCredentials, parseEmailSettings } from '../schemas/reauth'
 
@@ -26,7 +26,8 @@ export const api = {
   detectWorkspaces: (accountId: string, requestId: string) => request('POST', 'api/workspace-detect', { accountIds: [accountId], requestId }).then(parseJobs),
   forceSubmit: (sourceRequestId: string, workspaceId: string, requestId: string, originalWorkspace = false) => request('POST', 'api/force-submit', { sourceRequestId, workspaceId, requestId, confirmation: originalWorkspace ? 'reauth_original_workspace' : 'replace_workspace_and_disable' }).then(parseJobs),
   freeFallback: (sourceRequestId: string, requestId: string) => request('POST', 'api/free-fallback', { sourceRequestId, requestId, confirmation: 'fallback_free_and_disable' }).then(parseJobs),
-  degradeCycles: () => request('GET', 'api/degrade-cycles') as Promise<{ config: DegradeConfig; cycles: DegradeCycle[]; now: number }>,
-  saveDegradeConfig: (config: DegradeConfig) => request('POST', 'api/degrade-config', config) as Promise<{ config: DegradeConfig }>,
+  degradeCycles: () => request('GET', 'api/degrade-cycles') as Promise<{ config: DegradeConfig; cycles: DegradeCycle[]; groups?: GroupOption[]; now: number }>,
+  saveDegradeConfig: (config: DegradeConfig) => request('POST', 'api/degrade-config', config) as Promise<{ config: DegradeConfig; imported?: number }>,
+  degradeImport: () => request('POST', 'api/degrade-import', {}) as Promise<{ imported: number }>,
   degradeAction: (accountId: string, action: DegradeManualAction, requestId: string) => request('POST', 'api/degrade-action', { accountId, action, requestId }) as Promise<{ cycle: DegradeCycle }>,
 }

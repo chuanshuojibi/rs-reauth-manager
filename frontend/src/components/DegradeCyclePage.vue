@@ -1,20 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { RefreshCw, Play, LogOut, Ban, CheckCircle2, Save } from '@lucide/vue'
+import { RefreshCw, Play, LogOut, Ban, CheckCircle2, Save, Import } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZCard } from '@codex-proxy/ui/card'
 import { ZInput } from '@codex-proxy/ui/input'
+import { ZSelect } from '@codex-proxy/ui/select'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import { ZTag } from '@codex-proxy/ui/tag'
 import Notice from './Notice.vue'
 import { api } from '../api'
-import type { Account, DegradeConfig, DegradeCycle, DegradeManualAction } from '../types'
+import type { Account, DegradeConfig, DegradeCycle, DegradeManualAction, GroupOption } from '../types'
 import { defaultDegradeConfig } from '../types'
 import { requestId } from '../utilities/requestId'
 
 const props = defineProps<{ enabled: boolean; accounts: Account[] }>()
 const config = ref<DegradeConfig>(defaultDegradeConfig())
 const cycles = ref<DegradeCycle[]>([])
+const groups = ref<GroupOption[]>([])
 const serverNow = ref(Date.now())
 const loading = ref(false)
 const busy = ref(false)
@@ -62,6 +64,15 @@ const cooldownHours = numberField('cooldownHours')
 const maxRecheckRetries = numberField('maxRecheckRetries')
 const maxRounds = numberField('maxRounds')
 
+// 分组下拉：显示分组名、存 ID；已保存的旧 ID 不在列表中时保留为一项，不静默清空。
+const groupOptions = (emptyLabel: string, current: string) => {
+  const options = [{ value: '', label: emptyLabel }, ...groups.value.map(g => ({ value: g.id, label: g.name }))]
+  if (current && !options.some(o => o.value === current)) options.push({ value: current, label: `已保存的分组（${current}）` })
+  return options
+}
+const degradedGroupOptions = computed(() => groupOptions('留空（仅接收事件推送）', config.value.degradedGroupId))
+const normalGroupOptions = computed(() => groupOptions('留空（原地重新启用）', config.value.normalGroupId))
+
 const activeCount = computed(() => cycles.value.filter(c => ['logging_out', 'cooling', 'reauthing', 'rechecking'].includes(c.state)).length)
 
 async function load() {
@@ -71,6 +82,7 @@ async function load() {
     const res = await api.degradeCycles()
     config.value = res.config
     cycles.value = res.cycles
+    groups.value = res.groups ?? []
     serverNow.value = res.now || Date.now()
   } catch (e) {
     error.value = (e as Error).message
@@ -86,7 +98,23 @@ async function saveConfig() {
   try {
     const res = await api.saveDegradeConfig(config.value)
     config.value = res.config
-    notice.value = '降智闭环配置已保存'
+    notice.value = res.imported ? `降智闭环配置已保存，已导入 ${res.imported} 个存量降智账号` : '降智闭环配置已保存'
+    if (res.imported) await load()
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function importExisting() {
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.degradeImport()
+    await load()
+    notice.value = res.imported ? `已导入 ${res.imported} 个存量降智账号，开始退登冷却` : '没有待导入的存量降智账号'
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -131,8 +159,8 @@ onMounted(load)
         <ZSwitch v-model="config.enabled" label="开启降智退登冷却闭环" />
         <div class="form-grid">
           <label class="field-label">冷却时间（小时）<ZInput v-model="cooldownHours" type="number" min="1" max="168" /></label>
-          <label class="field-label">降智信号分组 ID（方案 A）<ZInput v-model="config.degradedGroupId" placeholder="可选：留空则仅接收事件推送" /></label>
-          <label class="field-label">恢复后归位分组 ID<ZInput v-model="config.normalGroupId" placeholder="可选：复检正常后移回此分组" /></label>
+          <label class="field-label">降智信号分组（方案 A）<ZSelect v-model="config.degradedGroupId" :options="degradedGroupOptions" aria-label="降智信号分组" /></label>
+          <label class="field-label">恢复后归位分组<ZSelect v-model="config.normalGroupId" :options="normalGroupOptions" aria-label="恢复后归位分组" /></label>
           <label class="field-label">cpr-jzjc 插件 ID<ZInput v-model="config.jzjcPluginId" /></label>
           <label class="field-label">复检异常重试次数<ZInput v-model="maxRecheckRetries" type="number" min="0" max="5" /></label>
           <label class="field-label">最大循环轮数（0=不限）<ZInput v-model="maxRounds" type="number" min="0" max="100" /></label>
