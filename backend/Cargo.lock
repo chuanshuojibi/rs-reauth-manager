@@ -137,7 +137,7 @@ dependencies = [
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=4ed77ee960b99739f518828bd6711b55433b15f8#4ed77ee960b99739f518828bd6711b55433b15f8"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=fb2604c09f5ee6ae9254a2859c9e0750c2d9f3e4#fb2604c09f5ee6ae9254a2859c9e0750c2d9f3e4"
 dependencies = [
  "base64 0.23.1",
  "semver",
