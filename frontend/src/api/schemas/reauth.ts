@@ -1,5 +1,6 @@
 import type { Account, Job, EmailCodePolicy, AutomationConfig, Options, EmailChangeRecord } from '../../types'
 import { schedulingKeys, schedulingPolicy, type SchedulingPolicy } from '../../types'
+import { normalizeEmailSuffix } from '../../utilities/emailSuffix'
 import { isRecord } from '../request'
 
 function parseEmailCodePolicy(value: unknown): EmailCodePolicy {
@@ -37,6 +38,7 @@ function account(value: unknown): value is Account {
 function job(value: unknown): value is Job {
   return isRecord(value) && typeof value.requestId === 'string' && typeof value.accountId === 'string'
     && typeof value.message === 'string' && typeof value.step === 'string'
+    && (value.changeRequestId === undefined || typeof value.changeRequestId === 'string')
     && (value.smsError === undefined || typeof value.smsError === 'string' && value.smsError.length <= 800)
     && (value.phoneAttempt === undefined || typeof value.phoneAttempt === 'number' && Number.isSafeInteger(value.phoneAttempt) && value.phoneAttempt >= 0)
     && (value.label === undefined || typeof value.label === 'string' && value.label.length <= 254)
@@ -83,6 +85,7 @@ export function parseOptions(value: unknown): Options {
 
 export function parseEmailChanges(value: unknown): { records: EmailChangeRecord[] } {
   if (!isRecord(value) || !Array.isArray(value.records) || value.records.length > 100 || !value.records.every(r => isRecord(r)
+    && (r.sourceAccountId === undefined || nullableString(r.sourceAccountId))
     && ['requestId', 'email', 'newEmail', 'step', 'message'].every(k => typeof r[k] === 'string')
     && typeof r.status === 'string' && ['running', 'verifying', 'success', 'failed', 'review', 'interrupted', 'cancelled'].includes(r.status)
     && typeof r.createdAt === 'number' && Number.isSafeInteger(r.createdAt) && r.createdAt >= 0 && typeof r.hasCredentials === 'boolean'
@@ -94,7 +97,25 @@ export function parseEmailCredentials(value: unknown): string {
   if (!isRecord(value) || typeof value.credentials !== 'string' || value.credentials.length > 2000) throw new Error('换绑资料格式无效')
   return value.credentials
 }
-export function parseEmailSettings(value: unknown): { emailSuffix: string } {
+export function parseEmailSettings(value: unknown) {
   if (!isRecord(value) || typeof value.emailSuffix !== 'string' || value.emailSuffix.length > 253) throw new Error('邮箱后缀设置格式无效')
-  return { emailSuffix: value.emailSuffix }
+  const { emailSuffix, omniMailHost, omniMailTimeoutSeconds } = value
+  if (omniMailHost !== undefined && (typeof omniMailHost !== 'string' || omniMailHost.length > 253))
+    throw new Error('OmniMail 站点域名无效')
+  if (omniMailTimeoutSeconds !== undefined && (typeof omniMailTimeoutSeconds !== 'number' || !Number.isInteger(omniMailTimeoutSeconds) || omniMailTimeoutSeconds < 2 || omniMailTimeoutSeconds > 10))
+    throw new Error('OmniMail 超时设置无效')
+  return { emailSuffix, ...(omniMailHost !== undefined && { omniMailHost }), ...(omniMailTimeoutSeconds !== undefined && { omniMailTimeoutSeconds }) }
+}
+
+export function parseMailConfig(value: unknown) {
+  if (!isRecord(value) || typeof value.mailRefreshInterval !== 'number' || ![0, 5, 10, 30, 60, 120].includes(value.mailRefreshInterval))
+    throw new Error('OmniMail 公开配置格式无效')
+  return value.mailRefreshInterval
+}
+
+export function parseMailDomains(value: unknown): string[] {
+  if (!isRecord(value) || !Array.isArray(value.domains) || value.domains.length > 256 ||
+      !value.domains.every(d => typeof d === 'string' && d && normalizeEmailSuffix(d) === d))
+    throw new Error('OmniMail 收件域名格式无效')
+  return value.domains
 }

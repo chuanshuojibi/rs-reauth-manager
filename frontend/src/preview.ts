@@ -12,7 +12,7 @@ export function installPreview() {
   let enabled = true
   const emailChanges: EmailChangeRecord[] = []
   const emailCredentials = new Map<string, string>()
-  let emailSuffix = ''
+  let emailSuffix = '', omniMailHost = '', omniMailTimeoutSeconds = 5
   let automation = defaultAutomation()
   let emailCodePolicy = 'wait'
   const scheduling = schedulingPolicy()
@@ -28,14 +28,18 @@ export function installPreview() {
     if (input.path === 'api/email-changes') return encode({ records: [...emailChanges].reverse() })
     if (input.path === 'api/email-settings') {
       if (input.method === 'POST') emailSuffix = normalizeEmailSuffix(body.emailSuffix)
-      return encode({ emailSuffix })
+      if (input.method === 'POST' && body.omniMailHost !== undefined) omniMailHost = body.omniMailHost
+      if (input.method === 'POST' && body.omniMailTimeoutSeconds !== undefined) omniMailTimeoutSeconds = body.omniMailTimeoutSeconds
+      return encode({ emailSuffix, omniMailHost, omniMailTimeoutSeconds })
     }
+    if (input.path === 'api/omnimail-session') return encode({ site: '', code: '' })
+    if (input.path === 'api/omnimail-check') throw new Error('预览模式不连接 OmniMail，请在插件中测试')
     if (input.path === 'api/email-begin') {
       if (!enabled) throw new Error('插件已关闭')
       if (!emailChanges.some(r => r.requestId === body.requestId)) {
         if (emailChanges.some(r => ['running', 'verifying'].includes(r.status))) throw new Error('换绑会话正在进行')
-        emailChanges.push({ requestId: body.requestId, email: body.email, newEmail: body.newEmail, status: 'running', step: 'email_code', message: '模拟验证码已发送，输入任意六位数字完成模拟换绑，未访问真实账号', createdAt: Date.now(), hasCredentials: false })
-        emailCredentials.set(body.requestId, `${body.newEmail}----${body.password}----${body.totpSecret}`)
+        emailChanges.push({ requestId: body.requestId, sourceAccountId: body.sourceAccount?.id, email: body.email, newEmail: body.newEmail, status: 'running', step: 'email_code', message: '模拟验证码已发送，输入任意六位数字完成模拟换绑，未访问真实账号', createdAt: Date.now(), hasCredentials: false })
+        emailCredentials.set(body.requestId, body.sourceAccount ? `${body.newEmail}----preview----GEZDGNBVGY3TQOJQ` : `${body.newEmail}----${body.password}----${body.totpSecret}`)
       }
       return encode({ records: [...emailChanges].reverse() })
     }
@@ -56,6 +60,15 @@ export function installPreview() {
         emailChanges.splice(emailChanges.indexOf(record), 1); emailCredentials.delete(record.requestId)
       }
       return encode({ records: [...emailChanges].reverse() })
+    }
+    if (input.path === 'api/import' && body.changeRequestId) {
+      const record = emailChanges.find(r => r.requestId === body.changeRequestId && r.status === 'success')
+      const original = accounts.find(a => a.id === record?.sourceAccountId)
+      if (!record || !original) throw new Error('缺少已成功换绑的原账号')
+      const id = `acct_preview_import_${accounts.length}`
+      accounts.push({ ...original, id, name: record.newEmail, email: record.newEmail })
+      jobs.push({ requestId: `${body.requestId}:import`, changeRequestId: body.changeRequestId, label: record.newEmail, accountId: id, kind: 'import', status: 'success', step: 'success', message: '模拟导入成功', startedAt: Date.now(), finishedAt: Date.now() })
+      return encode({ jobs })
     }
     if (input.path === 'api/import' || input.path === 'api/import-batch') {
       if (!enabled) throw new Error('插件已关闭，请先打开插件开关')

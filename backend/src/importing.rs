@@ -1,4 +1,6 @@
 //! 通过 CPR 原生 OAuth 导入账号，登录秘密仅保留在私有进程内存
+mod changed_email;
+
 use crate::{
     Job, Manager, Queue,
     host::{admin, fault, now, query},
@@ -71,7 +73,7 @@ struct Settings {
     group_ids: Vec<String>,
 }
 impl Settings {
-    fn validate(&self) -> Result<(), PluginFault> {
+    fn validate(&self, inherited: bool) -> Result<(), PluginFault> {
         let m = &self.model_access;
         if self.notes.chars().count() > 500
             || self
@@ -84,8 +86,12 @@ impl Settings {
                 .is_some_and(|v| v == 0 || v > u32::MAX as u64)
             || self.group_ids.len() > 100
             || self.group_ids.iter().any(|s| s.is_empty() || s.len() > 128)
-            || m.mode != "allowlist"
-            || m.models.is_empty()
+            || !match m.mode.as_str() {
+                "allowlist" => !m.models.is_empty(),
+                "denylist" => inherited && !m.models.is_empty(),
+                "all" => inherited && m.models.is_empty(),
+                _ => false,
+            }
             || m.models.len() > 256
             || m.models.iter().any(|s| {
                 s.is_empty()
@@ -117,6 +123,14 @@ pub(crate) struct Import {
     login_proxy_url: String,
     save_login_notes: bool,
     settings: Settings,
+    #[serde(skip)]
+    source: Value,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Submission {
+    Regular(Import),
+    Changed(changed_email::Request),
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -160,7 +174,7 @@ fn validate(request: &mut Import) -> Result<String, PluginFault> {
     if request.save_login_notes {
         request.settings.notes = notes.clone()
     }
-    request.settings.validate()?;
+    request.settings.validate(!request.source.is_null())?;
     request.settings.model_access.models.sort();
     request.settings.model_access.models.dedup();
     request.settings.group_ids.sort();
@@ -203,8 +217,17 @@ pub(crate) async fn resolve_login_proxy(
         json!({"id":p["id"],"revision":p["revision"],"endpoint":p["endpoint"]}),
     ))
 }
-async fn check_request(host: &HostClient, request: &Import) -> Result<(Route, Value), PluginFault> {
+async fn check_request(
+    host: &HostClient,
+    request: &Import,
+    previous_account_id: Option<&str>,
+) -> Result<(Route, Value), PluginFault> {
     let accounts = crate::rows(host).await?;
+    if let Some(id) = previous_account_id
+        && accounts["accounts"].as_array().into_iter().flatten().any(|a| a["id"] == id)
+    {
+        return Err(fault("上次导入创建的账号仍存在，请先在 CPR 中核对该账号"));
+    }
     if accounts["accounts"]
         .as_array()
         .into_iter()
@@ -247,7 +270,7 @@ async fn launch(
         .ok_or_else(|| fault("CPR 授权流程无效"))?
         .to_owned();
     let input = json!({"mode":"import","manualPhone":true,"notes":notes,"email":request.email,"authorizationUrl":start["authorizationUrl"],"accountId":request.workspace_id});
-    let snapshot = json!({"email":request.email,"settings":request.settings,"transport":request.transport,"proxy":proxy_snapshot});
+    let snapshot = json!({"source":request.source,"email":request.email,"settings":request.settings,"transport":request.transport,"proxy":proxy_snapshot});
     runtime.start(input, proxy, flow, snapshot, id).await
 }
 
@@ -258,7 +281,7 @@ pub async fn start(
     id: String,
 ) -> Result<Worker, PluginFault> {
     validate(&mut request)?;
-    let proxy = check_request(host, &request).await?;
+    let proxy = check_request(host, &request, None).await?;
     runtime.prepare().await?;
     launch(runtime, host, request, id, proxy).await
 }
@@ -273,8 +296,49 @@ pub async fn submit(
     if !queue.enabled {
         return Err(fault("插件已关闭，请先打开插件开关"));
     }
-    let mut request: Import =
-        serde_json::from_slice(payload).map_err(|_| fault("导入请求格式无效"))?;
+    let submission = serde_json::from_slice(payload).map_err(|_| fault("导入请求格式无效"))?;
+    let mut previous_account_id = None;
+    let (mut request, change_request_id) = match submission {
+        Submission::Regular(request) => (request, None),
+        Submission::Changed(input) => {
+            let change_id = input.change_request_id.clone();
+            let previous = queue.jobs.iter().rposition(|job| {
+                job.change_request_id.as_ref() == Some(&change_id)
+            });
+            if let Some(repair_id) = input.repair_job_id.as_ref() {
+                if manager.worker.is_some() || queue.jobs.iter().any(Job::active) {
+                    return Err(fault("请等待当前授权队列结束后补写备注"));
+                }
+                let job = previous
+                    .map(|i| &mut queue.jobs[i])
+                    .filter(|job| job.request_id == *repair_id)
+                    .ok_or_else(|| fault("待核对任务已变化，请刷新后核对"))?;
+                if job.status != "success" {
+                    changed_email::repair_notes(host, job, &change_id).await?;
+                    job.finish("success", "已核对原记录的新邮箱和登录备注，请检查分组、权重、并发、图标和调度开关");
+                    crate::host::save(host, &queue, version).await?;
+                }
+                return Ok(json!({"jobs":queue.jobs}));
+            }
+            if let Some(i) = previous {
+                let job = &queue.jobs[i];
+                if !matches!(
+                    job.status.as_str(),
+                    "failed" | "cancelled" | "review" | "interrupted"
+                ) {
+                    return Ok(json!({"jobs":queue.jobs}));
+                }
+                if !job.account_id.is_empty() {
+                    previous_account_id = Some(job.account_id.clone());
+                }
+            }
+            let request = changed_email::prepare(host, input).await?;
+            if previous_account_id.as_deref() == request.source["id"].as_str() {
+                previous_account_id = None;
+            }
+            (request, Some(change_id))
+        }
+    };
     validate(&mut request)?;
     let id = format!("{}:import", request.request_id);
     if queue.jobs.iter().any(|j| j.request_id == id) {
@@ -283,10 +347,11 @@ pub async fn submit(
     if manager.worker.is_some() || queue.jobs.iter().any(Job::active) {
         return Err(fault("请等待当前授权队列结束后导入账号"));
     }
-    let proxy = check_request(host, &request).await?;
+    let proxy = check_request(host, &request, previous_account_id.as_deref()).await?;
     manager.runtime.prepare().await?;
     let mut job = Job::queued(id.clone(), String::new(), false);
     job.kind = "import".into();
+    job.change_request_id = change_request_id;
     job.label = request.email.clone();
     job.status = "running".into();
     job.step = "preparing".into();
@@ -404,10 +469,12 @@ pub async fn submit_batch(
 pub async fn finish(host: &HostClient, job: &mut Job, current: &Worker, output: &Value) {
     if output["event"] != "complete" {
         if output["code"] == "workspace" {
-            job.finish(
-                "failed",
-                "工作区选择或授权校验失败，请核对后指定工作区 ID 重新导入",
-            );
+            let message = if current.snapshot["source"].is_null() {
+                "工作区选择或授权校验失败，请核对后指定工作区 ID 重新导入"
+            } else {
+                "新邮箱的工作区选择或授权校验失败，请核对新账号的工作区访问权限后重试导入"
+            };
+            job.finish("failed", message);
             job.step = "workspace".into();
             job.workspace_choices = crate::workspace_choices(output);
             return;
@@ -421,18 +488,34 @@ pub async fn finish(host: &HostClient, job: &mut Job, current: &Worker, output: 
         );
         return;
     }
-    job.log("收到授权回调，交由 CPR 交换令牌并创建账号");
+    job.log("收到授权回调，准备交由 CPR 交换令牌并导入账号");
+    let mut stage = "核对登录代理与原账号配置";
+    let mut creation_attempted = false;
     let result = async {
         let selected = &current.snapshot["proxy"];
         if !selected.is_null() {
             let proxies = catalog(host, "/api/admin/proxies").await?;
             if !proxies.iter().any(|p| p["id"] == selected["id"] && p["revision"] == selected["revision"] && p["enabled"] == true && p["endpoint"] == selected["endpoint"]) { return Err(fault("登录期间代理配置发生变化，已停止导入")) }
         }
-        // 先停用建号，核对身份与参数后再按要求启用
+        // CPR may update the source row. Keep its settings and defer login notes
+        // until the returned OAuth identity has been verified.
         let mut settings = current.snapshot["settings"].clone(); settings["enabled"] = json!(false);
-        let done = admin(host, "POST", "/api/admin/accounts/oauth/complete", Some(json!({"provider":"openai","flowId":current.flow,"callbackUrl":output["callbackUrl"],"settings":settings}))).await?;
+        let source = &current.snapshot["source"];
+        changed_email::recheck(host, &current.snapshot).await?;
+        let mut initial = settings.clone();
+        if !source.is_null() {
+            initial["notes"] = Value::Null;
+            initial["name"] = source["name"].clone();
+            initial["platformIcon"] = source["platformIcon"].clone();
+        }
+        stage = "CPR 交换令牌并导入账号";
+        job.log(stage);
+        creation_attempted = true;
+        let done = admin(host, "POST", "/api/admin/accounts/oauth/complete", Some(json!({"provider":"openai","flowId":current.flow,"callbackUrl":output["callbackUrl"],"settings":initial}))).await?;
         let id = done["accountId"].as_str().filter(|id| valid_id(id)).ok_or_else(|| fault("导入结果未知，请在 CPR 中核对账号，勿重复提交"))?;
         job.account_id = id.into();
+        stage = "核对新邮箱、OAuth 凭据和停用状态";
+        job.log(stage);
         let detail = admin(host, "GET", &query("/api/admin/accounts/detail", &[("accountId",id)]), None).await?;
         let a = &detail["account"];
         let expected_email = current.snapshot["email"].as_str().unwrap_or_default();
@@ -440,14 +523,33 @@ pub async fn finish(host: &HostClient, job: &mut Job, current: &Worker, output: 
             return Err(fault("账号已创建，但身份或停用状态核对失败，请在 CPR 中核对"))
         }
         // 后续修改前持久化已创建的账号 ID
+        stage = "保存 CPR 账号记录 ID";
         let (mut queue, version) = crate::host::load(host).await?;
         if let Some(stored) = queue.jobs.iter_mut().find(|j| j.request_id == job.request_id) { stored.account_id = id.into() }
         crate::host::save(host, &queue, version).await?;
+        if a["id"] != id { return Err(fault("导入账号 ID 不匹配")) }
+        stage = "核对 CPR 返回的账号身份";
+        changed_email::verify_identity(source, a)?;
+        if !source.is_null() {
+            if source["id"] == id {
+                job.log("CPR 已在原记录更新邮箱和授权，继续同步配置");
+            }
+            stage = "同步账号配额设置";
+            job.log(stage);
+            changed_email::apply_quota(host, source, a).await?;
+            settings["name"] = source["name"].clone();
+            settings["platformIcon"] = source["platformIcon"].clone();
+        }
         let mut update = settings.clone();
         update["accountId"] = json!(id); update["connection"] = json!({"transport":current.snapshot["transport"]});
+        stage = "同步账号配置";
+        job.log(stage);
         admin(host, "POST", "/api/admin/accounts/update", Some(update.clone())).await?;
+        stage = "核对账号配置";
         verify(host, id, &settings, &current.snapshot).await?;
         if current.snapshot["settings"]["enabled"] == true {
+            stage = "启用并核对账号调度状态";
+            job.log(stage);
             update["enabled"] = json!(true);
             admin(host, "POST", "/api/admin/accounts/update", Some(update)).await?;
             settings["enabled"] = json!(true);
@@ -456,11 +558,17 @@ pub async fn finish(host: &HostClient, job: &mut Job, current: &Worker, output: 
         Ok::<(), PluginFault>(())
     }.await;
     match result {
+        Ok(()) if current.snapshot["source"]["id"] == job.account_id =>
+            job.finish("success", "CPR 已更新原账号的邮箱和授权，登录备注与配置核对通过"),
         Ok(()) => job.finish("success", "账号已导入 CPR，参数校验通过"),
-        Err(_) => job.finish(
-            "review",
-            "导入结果需要核对，请检查 CPR 账号及参数，勿重复提交",
-        ),
+        Err(error) => {
+            let http = error.http_status.map(|status| format!("（HTTP {status}）")).unwrap_or_default();
+            if creation_attempted || current.snapshot["source"].is_null() {
+                job.finish("review", &format!("{stage}失败{http}，导入结果需要核对，请检查 CPR 中的新邮箱账号及参数"));
+            } else {
+                job.finish("failed", &format!("{stage}失败{http}，尚未创建账号，可核对后重试"));
+            }
+        }
     }
 }
 async fn verify(
@@ -489,6 +597,21 @@ async fn verify(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    let source = &snapshot["source"];
+    changed_email::verify_identity(source, a)?;
+    if !source.is_null() {
+        // A reused row now has the new email and notes, so only an independent
+        // source can still be compared with its pre-import snapshot.
+        if source["id"] != id {
+            changed_email::recheck(host, snapshot).await?;
+        }
+        if ["quotaSettings", "autoUseQuotaCredits", "name", "platformIcon"].iter().any(|field| source[*field] != a[*field])
+            || !crate::eligible(a) || a["hasRefreshToken"] != true
+            || !a["email"].as_str().zip(snapshot["email"].as_str()).is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+        {
+            return Err(fault("换绑导入配置核对失败"));
+        }
+    }
     if a["id"] != id
         || a["enabled"] != settings["enabled"]
         || a["notes"].as_str().unwrap_or_default() != settings["notes"].as_str().unwrap_or_default()
@@ -529,22 +652,28 @@ mod tests {
             },
             group_ids: vec![],
         };
-        assert!(s.validate().is_ok());
+        assert!(s.validate(false).is_ok());
         s.weight = 101;
-        assert!(s.validate().is_err());
+        assert!(s.validate(false).is_err());
         s.weight = 1;
         s.concurrency_limit = Some(0);
-        assert!(s.validate().is_err());
+        assert!(s.validate(false).is_err());
         s.concurrency_limit = Some(u32::MAX.into());
-        assert!(s.validate().is_ok());
+        assert!(s.validate(false).is_ok());
+        s.model_access.mode = "denylist".into();
+        assert!(s.validate(true).is_ok());
+        assert!(s.validate(false).is_err());
         s.model_access.mode = "all".into();
-        assert!(s.validate().is_err());
+        assert!(s.validate(false).is_err());
+        assert!(s.validate(true).is_err());
+        s.model_access.models.clear();
+        assert!(s.validate(true).is_ok());
         s.model_access.mode = "allowlist".into();
         s.model_access.models.clear();
-        assert!(s.validate().is_err());
+        assert!(s.validate(false).is_err());
         s.model_access.models.push("gpt-5".into());
-        assert!(s.validate().is_ok());
+        assert!(s.validate(false).is_ok());
         s.model_access.models.push("gpt-*".into());
-        assert!(s.validate().is_err());
+        assert!(s.validate(false).is_err());
     }
 }

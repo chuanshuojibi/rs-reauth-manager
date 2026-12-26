@@ -78,14 +78,6 @@ h2, h3 { margin: 0; }
 
 /* 配置与导入页 */
 .settings-page { display: flex; flex-direction: column; gap: 16px; max-width: 920px; }
-.import-verification { max-width: 1260px; }
-.import-verification .import-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 320px); gap: 20px; align-items: start; }
-.import-layout > form { min-width: 0; }
-.import-phone { grid-column: 2; grid-row: 1; position: sticky; top: 12px; min-width: 0; }
-@media(max-width: 920px) {
-  .import-verification .import-layout { grid-template-columns: minmax(0, 1fr); }
-  .import-phone { grid-column: 1; position: static; }
-}
 .page-title { font-size: 18px; font-weight: 700; }
 .card-title { font-size: var(--z-font-size-lg); font-weight: 700; margin-bottom: 4px; }
 .card-desc { color: var(--z-color-text-tertiary); font-size: var(--z-font-size-sm); margin-bottom: 14px; }
@@ -135,10 +127,9 @@ h2, h3 { margin: 0; }
   .commands { justify-content: flex-start; }
 }
 
-.selection-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
-@media (max-width: 600px) {
-  .toolbar { width: 100%; min-width: 0; gap: 8px; }
-  .toolbar > .search { flex: 1 1 100%; min-width: 0; }
-  .toolbar > [class*="filter"] { min-width: 0; flex: 1 1 42%; }
-  .selection-count { font-size: var(--z-font-size-sm); }
+.email-change-overlay {
+  grid-template-rows: minmax(0, 1fr);
+  padding-top: calc(var(--visible-top) + 1rem);
+  padding-bottom: calc(var(--visible-bottom) + 1rem);
 }
+.email-change-overlay > .z-modal-panel { max-height: 100%; }

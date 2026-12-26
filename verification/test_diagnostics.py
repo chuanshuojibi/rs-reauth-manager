@@ -5,22 +5,39 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'protocol'))
-from diagnostics import describe_failure, sms_send_failure, stage_for_url, transport_reason
+from diagnostics import describe_failure, phone_failure, stage_for_url, transport_reason
 
 
 class DiagnosticTests(unittest.TestCase):
-    def test_sms_feedback_is_bounded_and_structured(self):
-        for message in ["<html>private</html>", "Authorization: Bearer private", "access_token=private",
-                        "code=private", "cookie: private", "https://example.com/private", "private@example.com"]:
-            summary, retry = sms_send_failure(400, {"error": {"message": message, "code": "bad_phone"}}, ())
-            self.assertTrue(retry)
-            self.assertIn("bad_phone", summary)
-            self.assertNotIn("private", summary)
-        self.assertEqual(sms_send_failure(503, "<html>private</html>", ()), ("HTTP 503", False))
-        summary, _ = sms_send_failure(400, {"message": "test " * 200}, ())
-        self.assertLessEqual(len(summary), 320)
-        summary, _ = sms_send_failure(400, {"error": "bad_phone", "error_description": "Invalid 012345 abcdef"}, ("abcdef",))
-        self.assertEqual(summary, "HTTP 400 · bad_phone · Invalid *** ***")
+    def test_phone_diagnostics_drop_all_free_text(self):
+        for body in ["<html>private</html>", {"error": {"message": "private", "code": "private"}},
+                     {"error": "private", "detail": {"message": "OTP code has expired"}},
+                     {"error": {"code": ["private"]}}, {"message": "private" * 4096}]:
+            self.assertEqual(phone_failure(400, body)[0], "phone_send_failed")
+            self.assertEqual(phone_failure(403, body, verifying=True), ("phone_forbidden", False))
+
+    def test_explicit_account_status_is_not_a_second_factor_error(self):
+        for reason in ["account_deactivated", "account_deleted", "account_banned"]:
+            value = describe_failure({"error": reason}, attempt={"stage": "mfa_verify", "httpStatus": 403})
+            self.assertEqual(value, {"code": "account", "diagnostic": {
+                "stage": "mfa_verify", "reason": reason, "httpStatus": 403}})
+            self.assertEqual(describe_failure({"error":reason}, attempt={"httpStatus":429})["code"], "limited")
+
+    def test_phone_reason_uses_only_explicit_codes(self):
+        for code, expected in [("wrong_phone_otp_code", "phone_code_invalid"),
+                               ("expired_code", "phone_code_expired"),
+                               ("max_check_attempts", "phone_attempts_exhausted"),
+                               ("preauth_cookie_invalid", "session_expired"),
+                               ("verify_geo_block", "phone_geo_blocked"),
+                               ("voip_phone_disallowed", "phone_voip_disallowed"),
+                               ("fraud_guard", "phone_fraud_guard")]:
+            reason, retry = phone_failure(400, {"detail":{"error_code":code}}, verifying=True)
+            self.assertFalse(retry)
+            self.assertEqual(reason, expected)
+            self.assertEqual(describe_failure({"error":reason})["code"], "phone")
+        self.assertEqual(phone_failure(429, {"error":"expired_code"}, verifying=True), ("rate_limited", False))
+        self.assertEqual(phone_failure(400, {"error":"invalid_state"}), ("session_expired", False))
+        self.assertEqual(describe_failure({"error":"invalid_state"})["code"], "state")
 
     def test_sms_retries_only_for_recoverable_send_errors(self):
         for status, code, allowed in [(400, "phone_number_not_supported", True),
@@ -29,7 +46,7 @@ class DiagnosticTests(unittest.TestCase):
                                       (400, "phone_verification_rate_limited", False),
                                       (400, "too_many_requests", False),
                                       (409, "session_expired", False), (429, "rate_limit_exceeded", False)]:
-            _, retry = sms_send_failure(status, {"error": {"code": code}}, ())
+            _, retry = phone_failure(status, {"error": {"code": code}})
             self.assertEqual(retry, allowed, code)
 
     def test_mfa_reasons_do_not_all_mean_wrong_secret(self):

@@ -13,6 +13,8 @@ use gateway_plugin_sdk::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use sha2::{Digest, Sha256};
+
 const AUTH: &str = "https://api.openai.com/auth";
 const IDENTITY_ERROR: &str = "本次授权的令牌或工作区信息校验失败，未更改账号或提交凭据";
 
@@ -169,23 +171,83 @@ fn save_error(error: SessionError) -> &'static str {
     }
 }
 
-pub async fn commit(
-    host: &HostClient,
-    id: &str,
-    snapshot: &Value,
-    output: &Value,
-) -> Result<(Option<&'static str>, Value), WriteError> {
-    let original = &snapshot["settings"];
-    let (identity, access) = validate(output, original)?;
-    let current = detail(host, id).await?;
-    unchanged(&current, snapshot, original)?;
-    let credential: AuthCredential = auth_call(
+// 仅保留在当前 Worker 内存中，不进入队列、日志或协议进程
+pub struct RefreshGuard {
+    digest: [u8; 32],
+    next_refresh: Option<i64>,
+}
+
+fn fingerprint(credential: &mut AuthCredential) -> Option<RefreshGuard> {
+    // 宿主延期会推进版本并修改下次刷新时间，其余字段（包括过期时间）必须完全一致
+    let next_refresh = credential.facts.next_refresh_at_ms.take();
+    let mut hash = Sha256::new();
+    let result = serde_json::to_writer(&mut hash, &credential.facts);
+    credential.facts.next_refresh_at_ms = next_refresh;
+    result.ok()?;
+    Some(RefreshGuard {
+        digest: hash.finalize().into(),
+        next_refresh,
+    })
+}
+
+async fn read_credential(host: &HostClient, id: &str) -> Result<AuthCredential, PluginFault> {
+    auth_call(
         host,
         "host.auth.get",
         &json!({"account_id": id}),
         "原账号凭据读取失败，未提交工作区授权",
     )
-    .await?;
+    .await
+}
+
+pub async fn refresh_guard(host: &HostClient, id: &str, a: &Value) -> Option<RefreshGuard> {
+    let mut credential = read_credential(host, id).await.ok()?;
+    if credential.account_id != id
+        || credential.provider_id != "openai"
+        || Some(credential.credential_revision) != a["_credentialRevision"].as_u64()
+    {
+        return None;
+    }
+    fingerprint(&mut credential)
+}
+
+pub async fn commit(
+    host: &HostClient,
+    id: &str,
+    snapshot: &mut Value,
+    output: &Value,
+    guard: Option<&RefreshGuard>,
+) -> Result<(Option<&'static str>, Value), WriteError> {
+    let (identity, access) = validate(output, &snapshot["settings"])?;
+    let current = detail(host, id).await?;
+    let same_workspace = output["event"] == "original_workspace";
+    let credential = match unchanged(&current, snapshot, &snapshot["settings"]) {
+        Ok(()) => read_credential(host, id).await?,
+        Err(conflict @ WriteError::RevisionAdvanced { to, .. })
+            if same_workspace
+                && current["status"] == "error"
+                && current["_credentialState"] == "ready"
+                && let Some(previous) = guard =>
+        {
+            let mut latest = read_credential(host, id).await?;
+            if latest.credential_revision != to
+                || latest.account_id != id
+                || latest.provider_id != "openai"
+                || !latest
+                    .facts
+                    .next_refresh_at_ms
+                    .is_some_and(|next| Some(next) > previous.next_refresh)
+                || fingerprint(&mut latest).is_none_or(|new| new.digest != previous.digest)
+            {
+                return Err(conflict);
+            }
+            // 只更新本次写回的比较基准。后续检查与宿主 CAS 仍要求精确版本
+            snapshot["credentialRevision"] = json!(to);
+            latest
+        }
+        Err(error) => return Err(error),
+    };
+    let original = &snapshot["settings"];
     let mut facts = credential.facts;
     // CPR 3.66 的 OAuth 凭据使用 v2，沿用宿主原格式及注册信息，不转换版本
     if !matches!(
@@ -204,7 +266,6 @@ pub async fn commit(
     {
         return Err(fault("原账号凭据缺少安装标识，未提交凭据").into());
     }
-    let same_workspace = output["event"] == "original_workspace";
     let principal_subject = facts
         .material
         .get("principal")

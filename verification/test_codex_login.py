@@ -205,8 +205,9 @@ class CodexLoginTests(unittest.TestCase):
         prompts = [m for m in messages if m.get("step") == "import_phone"]
         self.assertEqual(len(prompts), 3)
         self.assertNotIn("smsError", prompts[0])
-        self.assertEqual(prompts[1]["smsError"], "HTTP 400 · phone_number_invalid · Invalid number ***")
-        self.assertEqual(prompts[2]["smsError"], "HTTP 422 · Please use a different phone number.")
+        self.assertEqual(prompts[1]["diagnostic"], {"stage": "phone_send", "httpStatus": 400, "reason": "phone_number_invalid"})
+        self.assertEqual(prompts[2]["diagnostic"]["reason"], "phone_send_failed")
+        self.assertNotIn("Please use", json.dumps(messages))
         self.assertEqual(sum(url == URL for _, _, url, _ in calls), 1)
         self.assertEqual(sum(url.endswith("/add-phone/send") for _, _, url, _ in calls), 3)
         self.assertEqual(sum(url.endswith("/phone-otp/validate") for _, _, url, _ in calls), 1)
@@ -218,7 +219,9 @@ class CodexLoginTests(unittest.TestCase):
                 (status, {"error": {"code": code, "message": "Cannot send now."}}),
             ])
             self.assertEqual(messages[-1]["event"], "error")
-            self.assertEqual(messages[-1]["smsError"], f"HTTP {status} · {code} · Cannot send now.")
+            self.assertEqual(messages[-1]["diagnostic"]["reason"], {
+                400: "session_expired", 429: "rate_limited", 403: "phone_forbidden"}[status])
+            self.assertNotIn("Cannot send now", json.dumps(messages))
             self.assertEqual(sum(url.endswith("/add-phone/send") for _, _, url, _ in calls), 1)
 
     def test_import_sms_rejection_repeat_and_wrong_state_stop(self):

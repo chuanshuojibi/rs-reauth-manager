@@ -9,6 +9,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "protocol"))
 from runner import authorization
 
 data = json.loads(sys.stdin.readline())
+if "host" in data and "timeoutSeconds" in data:
+    assert data["host"] == "mail.example"
+    if data.get("revoke"):
+        assert data["refreshToken"] in {"om_rt_rotated", "om_rt_bad_catalog"}
+        print(json.dumps({"ok": True}))
+        sys.exit(0)
+    if data["timeoutSeconds"] == 7 and data.get("remember"):
+        print(json.dumps({"domains": [f"d{i}.example" for i in range(257)],
+                          "accessToken": "om_at_fixture", "refreshToken": "om_rt_bad_catalog"}))
+        sys.exit(0)
+    if data["timeoutSeconds"] == 8:
+        print(json.dumps({"mailRefreshInterval": 31}))
+        sys.exit(0)
+    assert data["timeoutSeconds"] == 6
+    if "refreshToken" in data:
+        assert data["refreshToken"] == "om_rt_fixture"
+        print(json.dumps({"accessToken": "om_at_rotated", "refreshToken": "om_rt_rotated"}))
+        sys.exit(0)
+    if "mailbox" in data:
+        assert data["mailbox"] == "email_platform_source@bb.com"
+        assert data["accessToken"] == "om_at_rotated" and data["since"] > 0
+        print(json.dumps({"code": "445566", "other": "private"}))
+        sys.exit(0)
+    if "login" in data:
+        assert data["login"] == {"email": "admin@mail.example", "password": " mail password ", "deviceName": "Example", "mfaCode": "123456"}
+        print(json.dumps({"domains": ["example.com"], "accessToken": "om_at_fixture", "refreshToken": "om_rt_fixture"}))
+    elif "accessToken" in data:
+        assert data["accessToken"] == "om_at_fixture"
+        print(json.dumps({"domains": ["Example.COM", "example.com"], "other": "private"}))
+    else:
+        print(json.dumps({"mailRefreshInterval": 30}))
+    sys.exit(0)
 
 
 def managed_roundtrip():
@@ -24,8 +56,12 @@ def managed_roundtrip():
 if data["email"].startswith(("managed-", "email_platform", "proxy_exact_binding")):
     managed_roundtrip()
 if data.get("mode") == "change_email":
-    assert data["proxy"] == ("cpr" if data["email"].startswith("email_platform") else "http://fixture:pass@127.0.0.1:21001")
-    assert data["newEmail"].endswith("@example.com")
+    if data["email"].startswith(("email_platform_source", "email_direct_source")):
+        assert data["proxy"] == ("cpr" if data["email"].startswith("email_platform") else "")
+        assert data["newEmail"] == data["email"].split("@")[0] + "@bb.com"
+    else:
+        assert data["proxy"] == ("cpr" if data["email"].startswith("email_platform") else "http://fixture:pass@127.0.0.1:21001")
+        assert data["newEmail"].endswith("@example.com")
     assert "fixture-password" in data["notes"]
     for stage in ['web_home', 'web_csrf', 'web_signin', 'password', 'mfa_issue', 'mfa_verify', 'web_callback', 'web_session', 'change_begin']:
         print(json.dumps({'event': 'diagnostic', 'entry': {'action': 'response', 'stage': stage, 'method': 'POST', 'httpStatus': 200, 'elapsedMs': 123, 'responseBytes': 512, 'raw': 'fixture-password GEZDGNBVGY3TQOJQ'}}), flush=True)
@@ -60,6 +96,10 @@ assert "----" in data["notes"]
 assert data["email"] in data["notes"]
 assert data["authorizationUrl"].startswith("https://chatgpt.com/codex/desktop-auth?")
 assert authorization(data["authorizationUrl"])[1] == "fixture"
+if data.get("mode") == "import":
+    if data["email"] == "email_platform_source@bb.com":
+        assert data["accountId"] == ""
+    assert "changedEmailImport" not in data
 print(json.dumps({"event": "step", "step": "login"}), flush=True)
 for _ in range(160 if data['email'].startswith('diagnostic_unsafe') else 1):
     print(json.dumps({'event':'diagnostic', 'entry':{'action':'response','stage':'consent','method':'GET','httpStatus':200,'elapsedMs':123,'pageType':'consent','rawResponse':'fixture-password fallback-private-rt','url':'private-host'}}), flush=True)
@@ -71,6 +111,7 @@ if data['email'].startswith('sms-import'):
     if data['email'].startswith('sms-import-success'):
         for number in ['+12025550145', '+12025550146']:
             print(json.dumps({'event': 'step', 'step': 'import_phone',
+                              'diagnostic': {'stage': 'phone_send', 'reason': 'phone_number_invalid', 'httpStatus': 400},
                               'smsError': 'HTTP 400 · phone_number_invalid · Please use another number.'}), flush=True)
             assert json.loads(sys.stdin.readline()) == {'phone': number}
             managed_roundtrip()

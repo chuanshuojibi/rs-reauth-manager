@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-from diagnostics import describe_failure, sms_send_failure, stage_for_url, transport_reason
+from diagnostics import describe_failure, phone_failure, stage_for_url, transport_reason
 from consent import workspace_ids
 
 
@@ -138,7 +138,6 @@ def run(data):
         phone_required = False
         phone_started = False
         phone_error = None
-        sms_error = None
         session_continuation = False
 
         def trace(self, action, **fields):
@@ -219,14 +218,11 @@ def run(data):
                             and page.path.rstrip('/') == '/phone-verification'
                             and self._oauth_page_type(body) == 'phone_otp_verification'):
                         return
-                summary, retry = sms_send_failure(status, body, (phone, email, password, secret))
+                reason, retry = phone_failure(status, body)
                 if not retry or response.headers.get('Retry-After'):
-                    self.sms_error = summary
-                    if status == 403:
-                        self.phone_error = 'phone_forbidden'
+                    self.phone_error = reason
                     raise PhoneVerificationRequired(self.phone_error)
-                # Another send requires a new command from the user in this same session.
-                feedback = {'smsError': summary}
+                feedback = {'diagnostic': {'stage': 'phone_send', 'reason': reason, 'httpStatus': status}}
                 self.last_oauth_error = ''
 
         def _oauth_complete_add_phone_for_continue(self, email, device_id, user_agent, impersonate, sms_client, current_url):
@@ -246,12 +242,12 @@ def run(data):
             code = read_code(emit, 'import_sms_code')
             self.phone_error = 'phone_verify_failed'
             response = self._phone_request('phone-otp/validate', {'code': code})
-            if response.status_code != 200:
-                if response.status_code == 403:
-                    self.phone_error = 'phone_forbidden'
-                raise PhoneVerificationRequired(self.phone_error)
-            body = response.json()
-            if not isinstance(body, dict) or body.get('error'):
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if response.status_code != 200 or not isinstance(body, dict) or body.get('error'):
+                self.phone_error, _ = phone_failure(response.status_code, body, verifying=True)
                 raise PhoneVerificationRequired(self.phone_error)
             next_url = self._response_next_url(response, self.oauth_issuer)
             if not next_url or urlsplit(next_url).path.rstrip('/') in {'/phone-verification', '/add-phone'}:
@@ -441,8 +437,6 @@ def run(data):
                 elif oauth.phone_required:
                     result = {'error': 'phone_required'}
                 oauth.failed_authorization = describe_failure(result, attempt=oauth.last_attempt)
-                if oauth.sms_error:
-                    oauth.failed_authorization['smsError'] = oauth.sms_error
             return result
 
         def fallback(personal):

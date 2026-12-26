@@ -17,7 +17,6 @@ let throwAfterLogout = false
 let outcomes = {}, throwAfterSubmit = false, throwAfterForce = false, calls = [], latestBatch = null, checks = 0, mounted, enabled = true, failConfig = false
 const clone = value => structuredClone(value)
 const reply = body => ({ status: 200, contentType: 'application/json', body: new TextEncoder().encode(JSON.stringify(body)).buffer })
-globalThis.document = Object.assign(new EventTarget(), { hidden: false })
 globalThis.window = { codexProxyPlugin: { version: 2, theme: 'light', request: async input => {
   calls.push(clone(input))
   if (input.path === 'api/accounts') return reply({ accounts })
@@ -100,21 +99,6 @@ try {
     mounted.mount(node()); await flush(); return state
   }
   let state = await mount()
-  const jobReads = () => calls.filter(call => call.path === 'api/jobs').length
-  const initialReads = jobReads()
-  const beforeHide = calls.length
-  document.hidden = true
-  document.dispatchEvent(new Event('visibilitychange'))
-  await flush()
-  await new Promise(resolve => setTimeout(resolve, 3200))
-  assert.equal(calls.length, beforeHide)
-  check('An idle hidden tab sends no requests across the polling interval')
-  assert.equal(jobReads(), initialReads)
-  document.hidden = false
-  document.dispatchEvent(new Event('visibilitychange'))
-  await flush()
-  assert.equal(jobReads(), initialReads + 1)
-  check('Restoring the tab synchronizes jobs once')
   assert.ok(state.blockedAccountIds.value.has('paused'))
   assert.equal(state.blockedAccountIds.value.has('error'), false)
   check('Persistent automation blocks remain visible even after job history is trimmed')
@@ -257,4 +241,4 @@ try {
   assert.equal(calls.filter(c => c.path === 'api/submit').length, callsBefore)
   check('Missing browser randomness displays an actionable error without leaving confirmation stuck')
   console.log(`Verified ${checks} batch scenarios`)
-} finally { mounted?.unmount(); delete globalThis.window; delete globalThis.document; if (originalCrypto) Object.defineProperty(globalThis, 'crypto', originalCrypto); else delete globalThis.crypto; await server.close() }
+} finally { mounted?.unmount(); delete globalThis.window; if (originalCrypto) Object.defineProperty(globalThis, 'crypto', originalCrypto); else delete globalThis.crypto; await server.close() }

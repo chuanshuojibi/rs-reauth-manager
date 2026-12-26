@@ -179,6 +179,13 @@ async function callback(meta, payload) {
       if ('accountId' in data) { assert.deepEqual(Object.keys(data).sort(), ['accountId', 'name', 'provider']); dataReply = { flowId: `flow_${data.accountId}`, authorizationUrl: nativeAuthorization } }
       else { assert.deepEqual(Object.keys(data).sort(), ['name', 'outboundProxyId', 'provider']); const flowId = `import_flow_${importFlows.size}`; importFlows.set(flowId, data); dataReply = { flowId, authorizationUrl: nativeAuthorization } }
     }
+    else if (url.pathname === '/api/admin/accounts/batch-update' && data.quotaSettings) {
+      const a = accounts.find(a => a.id === data.accountIds[0])
+      assert.equal(a.enabled, false)
+      a.quotaSettings = data.quotaSettings
+      a.autoUseQuotaCredits = data.autoUseQuotaCredits
+      dataReply = {}
+    }
     else if (url.pathname === '/api/admin/accounts/batch-update') {
       assert.equal(meta.params.method, 'POST'); assert.deepEqual(Object.keys(data).sort(), ['accountIds', 'enabled']); assert.equal(data.accountIds.length, 1); assert.equal(typeof data.enabled, 'boolean')
       const a = accounts.find(a => a.id === data.accountIds[0]); assert.equal(a.capacity.usedSlots, 0)
@@ -199,13 +206,41 @@ async function callback(meta, payload) {
     else if (url.pathname === '/api/admin/accounts/update') {
       importUpdates.push(structuredClone(data)); const a = accounts.find(a => a.id === data.accountId); assert.ok(a)
       if (importUpdateFailure) { status = 502; code = 50201; dataReply = null }
-      else { for (const k of ['notes', 'enabled', 'concurrencyLimit', 'weight', 'modelAccess']) a[k] = structuredClone(data[k]); a.groups = groups.filter(g => data.groupIds.includes(g.id)); importTransports.set(a.id, data.connection.transport); dataReply = {} }
+      else {
+        for (const k of ['notes', 'enabled', 'concurrencyLimit', 'weight', 'modelAccess', 'name', 'platformIcon']) {
+          if (k in data) a[k] = structuredClone(data[k])
+        }
+        a.groups = groups.filter(g => data.groupIds.includes(g.id))
+        if (data.connection) importTransports.set(a.id, data.connection.transport)
+        dataReply = {}
+      }
     }
     else if (url.pathname === '/api/admin/accounts/oauth/complete' && importFlows.has(data.flowId)) {
       assert.equal(data.provider, 'openai'); assert.equal(data.settings.enabled, false); completes.push(structuredClone(data))
       if (importCompleteFailure) { status = 502; code = 50201; dataReply = null }
-      else {
+      else if (importFlows.get(data.flowId).name === 'email_platform_source_merge@bb.com') {
+        // CPR upserts on (provider, upstream user, upstream workspace) before the plugin reads the result.
+        const a = accounts.find(a => a.id === 'email_platform_source_merge')
+        assert.equal(data.settings.notes, null)
+        assert.deepEqual(data.settings.groupIds, a.groups.map(g => g.id))
+        for (const field of ['platformIcon', 'weight', 'concurrencyLimit', 'modelAccess']) {
+          assert.deepEqual(data.settings[field], a[field])
+        }
+        a.name = data.settings.name
+        a.email = importFlows.get(data.flowId).name
+        a.enabled = data.settings.enabled
+        revisions.set(a.id, revisions.get(a.id) + 1)
+        dataReply = { accountId: a.id }
+        status = 201
+      } else {
         const flow = importFlows.get(data.flowId), id = `acct_import_${importFlows.size}`, a = make(id)
+        if (flow.name.startsWith('email_platform_source')) {
+          a.userId = 'new-user'
+          a.accountId = 'new-workspace'
+          a.quotaSettings = {}
+          a.autoUseQuotaCredits = false
+          assert.equal(data.settings.notes, null)
+        }
         a.email = flow.name; a.name = flow.name; a.enabled = false; a.status = 'normal'; a.planType = 'free'
         a.notes = data.settings.notes; a.weight = data.settings.weight; a.concurrencyLimit = data.settings.concurrencyLimit; a.modelAccess = structuredClone(data.settings.modelAccess); a.groups = groups.filter(g => data.settings.groupIds.includes(g.id))
         a.outboundProxyEndpoint = flow.outboundProxyId ? 'http://127.0.0.1:21001' : null
@@ -274,7 +309,7 @@ const check = name => { passed++; console.log(`PASS ${name}`) }
 try {
   await start()
   check('RPC v7 handshake uses SDK default stage budgets')
-  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 32); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-phone')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
+  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 34); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/omnimail-check')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-phone')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
   const largeContext = { method: 'GET', uri: '/plugin/api/jobs', http_version: 'HTTP/1.1', headers: [{ name: 'x-fixture', value: Buffer.alloc(70000, 'x').toString('base64') }], peer_addr: null, client_ip: null }
   const contextual = await call('management.handle', { method: 'GET', path: 'api/jobs', query: '', content_type: null, headers: [] }, Buffer.alloc(0), 'management', largeContext)
   assert.equal(contextual.result.status, 200); assert.ok(!contextual.payload.includes('fixture-private-context')); check('RPC v7 carries large request context separately from metadata and business JSON')
@@ -341,6 +376,15 @@ try {
   await submit(['changed']); await tick(); accounts.find(a => a.id === 'changed').enabled = false; const count = completes.length; assert.equal((await finish('changed')).status, 'review'); assert.equal(completes.length, count); check('Configuration changes during login block credential writeback')
   const quotaChanged = proxyAccount('quota_limits_changed'); await submit([quotaChanged.id]); await tick(); quotaChanged.quotaLimits.weekly = 75
   const beforeQuotaChange = completes.length; assert.equal((await finish(quotaChanged.id)).status, 'review'); assert.equal(completes.length, beforeQuotaChange); check('Concurrent quota limit changes block OAuth writeback without overwriting the new policy')
+  const quotaPolicyAccount = proxyAccount('quota_policy_changed')
+  quotaPolicyAccount.quotaSettings = { weekly: { limitPercent: 90 } }
+  quotaPolicyAccount.autoUseQuotaCredits = false
+  await submit([quotaPolicyAccount.id]); await tick()
+  quotaPolicyAccount.quotaSettings.weekly.limitPercent = 80
+  const beforePolicyChange = completes.length
+  assert.equal((await finish(quotaPolicyAccount.id)).status, 'review')
+  assert.equal(completes.length, beforePolicyChange)
+  check('CPR 3.70 quotaSettings changes prevent stale writes')
   await submit(['credential_changed']); await tick(); revisions.set('credential_changed', 2); const previous = completes.length; assert.equal((await finish('credential_changed')).status, 'review'); assert.equal(completes.length, previous); check('Concurrent credential rotation blocks stale OAuth writeback')
   await submit(['slow', 'good']); await tick(); const startsBefore = starts.length; const c = completes.length; await request('cancel', { requestId: null }); await tick(); assert.equal(job('slow').status, 'cancelled'); assert.equal(job('good').status, 'cancelled'); assert.equal(starts.length, startsBefore); assert.equal(completes.length, c); check('Cancel kills current helper and stops all later accounts without writeback')
   failComplete = true; await submit(['uncertain']); assert.equal((await finish('uncertain')).status, 'review'); const committed = completes.length; await tick(); await tick(); assert.equal(completes.length, committed); failComplete = false; check('Uncertain native commit is never automatically replayed')
@@ -697,7 +741,8 @@ try {
     }
     assert.equal(current.step, 'import_phone')
     assert.equal(current.phoneAttempt, attempt)
-    assert.match(current.smsError, /HTTP 400.*phone_number_invalid.*Please use another number/)
+    assert.match(current.smsError, /手机号格式无效.*HTTP 400/)
+    assert.doesNotMatch(current.smsError, /Please use another number/)
     assert.equal((await request('import-phone', { requestId: secondId, action: 'send', value, attempt: attempt - 1 })).status, 400)
     assert.equal((await verifyPhone(secondId)).status, 400)
     assert.equal((await request('import-phone', { requestId: secondId, action: 'send', value, attempt })).status, 200)
@@ -718,7 +763,9 @@ try {
   await waitForPhone(limitedId, 'import_phone')
   assert.equal((await sendPhone(limitedId)).status, 200)
   assert.equal((await finishImport(limitedSms.requestId)).status, 'failed')
-  assert.match((await request('jobs')).value.jobs.find(j => j.requestId === limitedId).message, /HTTP 429.*Too many SMS requests/)
+  const limitedMessage = (await request('jobs')).value.jobs.find(j => j.requestId === limitedId).message
+  assert.match(limitedMessage, /限制登录频率.*HTTP 429/)
+  assert.doesNotMatch(limitedMessage, /Too many SMS requests/)
   assert.equal((await sendPhone(limitedId)).status, 400)
   check('Repeated SMS rejections are transient and stale retries are refused, rate limiting ends the session')
   const badBatch = batch('batch-valid', 'batch-invalid'); badBatch.accounts[1].totpSecret = 'not-base32!'
@@ -797,6 +844,37 @@ try {
   const rescan = async () => { queueState().last_scan_at = 0; await tick() }
   const blocked = async id => (await request('jobs')).value.blockedAccountIds.includes(id)
   await request('config', { enabled: true, automation: raceConfig })
+  for (const id of ['same_deferred', 'same_rotated', 'same_recovered', 'same_expiry_changed', 'same_no_deferral']) {
+    const a = fallbackAccount(id)
+    a.groups = [{ id: 'race', name: 'Race' }]
+    revisions.set(id, 5)
+    const old = credential(a)
+    old.facts.next_refresh_at_ms = Date.now() - 10000
+    credentials.set(id, old)
+    const saved = saves.length, started = starts.length
+    await rescan()
+    assert.equal(starts.at(-1).accountId, id)
+    revisions.set(id, 6)
+    old.credential_revision = 6
+    if (id !== 'same_no_deferral') old.facts.next_refresh_at_ms += 30000
+    if (id === 'same_rotated') old.facts.material.refresh_token = 'rotated-private-rt'
+    if (id === 'same_recovered') a.status = 'normal'
+    if (id === 'same_expiry_changed') old.facts.access_token_expires_at_ms = Date.now()
+    const done = await finish(id)
+    assert.equal(starts.length, started + 1)
+    if (id === 'same_deferred') {
+      assert.equal(done.status, 'success', done.message)
+      assert.equal(saves.length, saved + 1)
+      assert.equal(revisions.get(id), 7)
+      assert.ok(done.logs.some(entry => /刷新延期.*从 5 更新为 6/.test(entry.message)))
+    } else {
+      assert.equal(done.step, 'revision_conflict', done.message)
+      assert.equal(saves.length, saved)
+    }
+    assert.doesNotMatch(JSON.stringify(queueState()), /old-secret-rt|rotated-private-rt/)
+    accounts.splice(accounts.indexOf(a), 1)
+  }
+  check('Automatic original-workspace saves follow a deferred refresh only with unchanged credentials and an unresolved error')
   for (const id of ['same_auto_refresh', 'auto_refresh_again', 'auto_config_change', 'fb_auto_change', 'auto_host_recovered']) {
     const a = fallbackAccount(id)
     a.groups = [{ id: 'race', name: 'Race' }]
@@ -805,6 +883,11 @@ try {
     assert.equal(starts.at(-1).accountId, id)
     const first = job(id).requestId
     revisions.set(id, 2)
+    if (id === 'same_auto_refresh') {
+      credentials.get(id).credential_revision = 2
+      credentials.get(id).facts.material.access_token = 'rotated-access'
+      credentials.get(id).facts.next_refresh_at_ms = Date.now() + 20000
+    }
     if (id === 'auto_config_change') a.weight++
     const conflict = await finish(id)
     assert.equal(saves.length, saved); assert.equal(completes.length, completed); assert.equal(disables.length, disabled)
@@ -921,6 +1004,11 @@ try {
   check('Logout intent blocks automatic relogin, including disabled-account scans and plugin restart')
 
   assert.deepEqual((await request('email-settings')).value, { emailSuffix: '' })
+  assert.equal((await request('email-settings', { emailSuffix: '', omniMailHost: 'user@mail.example' })).status, 400)
+  const mailSettings = { emailSuffix: 'custom.example', omniMailHost: 'mail.example' }
+  assert.deepEqual((await request('email-settings', mailSettings)).value, mailSettings)
+  assert.deepEqual((await request('email-settings', { emailSuffix: '' })).value, { ...mailSettings, emailSuffix: '' })
+  assert.deepEqual((await request('email-settings', { emailSuffix: '', omniMailHost: '' })).value, { emailSuffix: '' })
   const beforeSettings = records.get('email-settings')
   for (const value of ['abc@bb.com', 'https://bb.com', 'bb.com/path', 'bb..com', '-bb.com', 'bb.\ncom']) {
     assert.equal((await request('email-settings', { emailSuffix: value })).status, 400)
@@ -932,6 +1020,37 @@ try {
   assert.deepEqual((await request('email-settings')).value, { emailSuffix: 'bb.com' })
   check('Email suffix settings use the manifest object schema, reject invalid domains, normalize input and survive restart')
 
+  const probe = { host: 'mail.example', timeoutSeconds: 6 }
+  const mailApiSettings = { ...mailSettings, omniMailTimeoutSeconds: 6 }
+  assert.deepEqual((await request('email-settings', mailApiSettings)).value, mailApiSettings)
+  assert.equal((await request('email-settings', { ...mailApiSettings, accessToken: 'om_at_fixture' })).status, 400)
+  assert.equal((await request('email-settings', { ...mailApiSettings, omniMailTimeoutSeconds: 11 })).status, 400)
+  assert.deepEqual((await request('email-settings', { emailSuffix: 'bb.com' })).value, { ...mailApiSettings, emailSuffix: 'bb.com' })
+  const persisted = records.get('email-settings')
+  for (const invalid of [{ host: '127.0.0.1' }, { host: 'mail.example/api' }, { timeoutSeconds: 0 }, { accessToken: 'om_rt_fixture' }, { accessToken: 'om_at_a\n' }, { path: '/custom' }])
+    assert.equal((await request('omnimail-check', { ...probe, ...invalid })).status, 400)
+  assert.deepEqual((await request('omnimail-check', probe)).value, { mailRefreshInterval: 30 })
+  assert.deepEqual((await request('omnimail-check', { ...probe, accessToken: 'om_at_fixture' })).value, { domains: ['example.com'] })
+  const mailLogin = { email: 'admin@mail.example', password: ' mail password ', deviceName: 'Example', mfaCode: '123456' }
+  assert.equal((await request('omnimail-check', { ...probe, timeoutSeconds: 8 })).status, 400)
+  const oversized = await request('omnimail-check', { ...probe, login: mailLogin, remember: true, timeoutSeconds: 7 })
+  assert.equal(oversized.status, 400)
+  assert.match(oversized.value.error.message, /256/)
+  assert.doesNotMatch(JSON.stringify(oversized), /om_at_|om_rt_|d256\.example/)
+  assert.equal(records.has('omnimail-session'), false)
+  check('Rust rejects unsupported intervals and oversized catalogs before saving a session')
+  assert.deepEqual((await request('omnimail-check', { ...probe, login: mailLogin })).value, { domains: ['example.com'] })
+  assert.equal((await request('omnimail-check', { ...probe, login: mailLogin, accessToken: 'om_at_fixture' })).status, 400)
+  assert.equal((await request('omnimail-check', { ...probe, login: { ...mailLogin, password: '' } })).status, 400)
+  assert.equal(records.get('email-settings'), persisted)
+  assert.ok(!JSON.stringify(persisted).includes('om_at_fixture'))
+  check('OmniMail checks use temporary credentials, validate timeouts and preserve settings on suffix updates')
+
+  assert.deepEqual((await request('omnimail-check', { ...probe, login: mailLogin, remember: true })).value, { domains: ['example.com'] })
+  const savedSession = records.get('omnimail-session')
+  assert.doesNotMatch(JSON.stringify(savedSession), /om_at_|om_rt_|mail password|123456/)
+  await stop(); await start()
+  assert.deepEqual((await request('omnimail-session', { action: 'status' })).value, { site: 'mail.example' })
   const emailBody = (prefix = 'email_login') => ({ requestId: randomUUID(), email: `${prefix}@example.com`, password: 'fixture-password', totpSecret: 'GEZDGNBVGY3TQOJQ', newEmail: `${prefix}_new@example.com`, proxyUrl: 'http://fixture:pass@127.0.0.1:21001' })
   const emailRecord = id => records.get('email-changes').value.records.find(r => r.requestId === id)
   async function emailWait(id, predicate) {
@@ -941,6 +1060,147 @@ try {
   assert.equal((await request('email-begin', { ...emailBody(), newEmail: 'bad' })).status, 400)
   assert.equal((await request('email-begin', { ...emailBody(), proxyUrl: 'ftp://invalid' })).status, 400)
   assert.equal((await request('email-begin', { ...emailBody(), proxyUrl: '', outboundProxyId: 'missing-proxy' })).status, 400)
+  const source = proxyAccount('email_platform_source')
+  Object.assign(source, { name: source.email, userId: 'source-user', quotaSettings: { weekly: { limitPercent: 77, warmup: { model: 'example' } } }, autoUseQuotaCredits: true, modelAccess: { mode: 'allowlist', models: ['example', 'sample'] }, weight: 29, concurrencyLimit: 3 })
+  importTransports.set(source.id, 'prefer_websocket')
+  const original = structuredClone(source)
+  const bound = { ...emailBody(source.id), proxyUrl: '', sourceAccount: { id: source.id, endpoint: source.outboundProxyEndpoint }, newEmail: source.id + '@bb.com' }
+  delete bound.password
+  delete bound.totpSecret
+  source.notes = 'other@example.com----fixture-password----GEZDGNBVGY3TQOJQ'
+  assert.equal((await request('email-begin', { ...bound, password: 'override', totpSecret: 'AAAA' })).status, 400)
+  source.notes = original.notes
+  for (const change of [
+    { proxyUrl: 'http://127.0.0.1:21001' }, { outboundProxyId: 'proxy_default' },
+    { newEmail: 'other@bb.com' }, { newEmail: source.id + '@unknown.example' },
+    { sourceAccount: { id: source.id, endpoint: '' } }, { sourceAccount: { ...bound.sourceAccount, id: 'good' } },
+  ]) assert.equal((await request('email-begin', { ...bound, ...change })).status, 400)
+  accountProxies.set(source.id, 'unavailable')
+  assert.equal((await request('email-begin', bound)).status, 400)
+  accountProxies.delete(source.id)
+  assert.equal((await request('email-begin', bound)).status, 200)
+  await emailWait(bound.requestId, r => r.step === 'email_code')
+  assert.equal(emailRecord(bound.requestId).sourceAccountId, source.id)
+  assert.deepEqual(proxyCalls.slice(-2), ['proxy_default', 'proxy_default'])
+  const codeLookup = { action: 'code', requestId: bound.requestId }
+  assert.equal((await request('omnimail-session', { ...codeLookup, requestId: randomUUID() })).status, 400)
+  assert.deepEqual((await request('omnimail-session', codeLookup)).value, { code: '445566' })
+  assert.notEqual(records.get('omnimail-session').value.sealed, savedSession.value.sealed)
+  assert.doesNotMatch(JSON.stringify(records.get('omnimail-session')), /om_at_|om_rt_|445566/)
+  assert.deepEqual((await request('omnimail-session', { action: 'forget' })).value, { revoked: true })
+  assert.equal((await request('omnimail-session', codeLookup)).status, 400)
+  check('OmniMail encrypted authorization survives restart, rotates and only reads the active target until revoked')
+  const sourceCode = { requestId: bound.requestId, code: '445566' }
+  await request('email-settings', { emailSuffix: 'changed.example' })
+  assert.equal((await request('email-code', sourceCode)).status, 400)
+  await request('email-settings', { emailSuffix: 'bb.com' })
+  source.outboundProxyEndpoint = null
+  assert.equal((await request('email-code', sourceCode)).status, 400)
+  source.outboundProxyEndpoint = original.outboundProxyEndpoint
+  assert.equal(emailRecord(bound.requestId).credentials, null)
+  assert.equal((await request('email-code', sourceCode)).status, 200)
+  await emailWait(bound.requestId, r => r.status === 'success')
+  assert.deepEqual(source, original)
+  const afterChange = { requestId: randomUUID(), changeRequestId: bound.requestId }
+  assert.equal((await request('import', { ...afterChange, changeRequestId: randomUUID() })).status, 400)
+  // A previously uncertain completion without an account can be retried explicitly.
+  const uncertainChange = { ...afterChange, requestId: randomUUID() }
+  importCompleteFailure = true
+  assert.equal((await request('import', uncertainChange)).status, 200)
+  const uncertainChangeJob = await finishImport(uncertainChange.requestId)
+  assert.equal(uncertainChangeJob.status, 'review')
+  assert.match(uncertainChangeJob.message, /CPR 交换令牌并导入账号/)
+  assert.equal(uncertainChangeJob.accountId, '')
+  importCompleteFailure = false
+  const unreportedAccount = make('unreported_changed_account')
+  unreportedAccount.email = bound.newEmail
+  accounts.push(unreportedAccount)
+  const beforeDuplicateEmail = starts.length
+  assert.equal((await request('import', { ...afterChange, requestId: randomUUID() })).status, 400)
+  assert.equal(starts.length, beforeDuplicateEmail)
+  accounts.pop()
+  // A partial creation cannot be submitted again while its new record exists.
+  const partialChange = { ...afterChange, requestId: randomUUID() }
+  importUpdateFailure = true
+  assert.equal((await request('import', partialChange)).status, 200)
+  const partialChangeJob = await finishImport(partialChange.requestId)
+  assert.equal(partialChangeJob.status, 'review')
+  assert.ok(partialChangeJob.accountId)
+  assert.equal(accounts.find(a => a.id === partialChangeJob.accountId).enabled, false)
+  importUpdateFailure = false
+  const beforeBlockedRetry = starts.length
+  assert.equal((await request('import', { ...afterChange, requestId: randomUUID() })).status, 400)
+  assert.equal(starts.length, beforeBlockedRetry)
+  // Simulate the administrator removing the incomplete new record after review.
+  accounts.splice(accounts.findIndex(a => a.id === partialChangeJob.accountId), 1)
+  revisions.delete(partialChangeJob.accountId)
+  accountProxies.delete(partialChangeJob.accountId)
+  assert.equal((await request('import', afterChange)).status, 200)
+  const migratedJob = await finishImport(afterChange.requestId)
+  assert.equal(migratedJob.status, 'success', migratedJob.message)
+  assert.equal(migratedJob.changeRequestId, bound.requestId)
+  const beforeRepeat = starts.length
+  assert.equal((await request('import', { ...afterChange, requestId: randomUUID() })).status, 200)
+  assert.equal(starts.length, beforeRepeat)
+  const migrated = accounts.find(a => a.id === migratedJob.accountId)
+  assert.equal(migrated.userId, 'new-user')
+  assert.equal(migrated.accountId, 'new-workspace')
+  for (const key of ['quotaSettings', 'autoUseQuotaCredits', 'modelAccess', 'concurrencyLimit', 'weight', 'enabled', 'groups', 'outboundProxyEndpoint']) assert.deepEqual(migrated[key], original[key])
+  assert.equal(migrated.notes, bound.newEmail + '----fixture-password----GEZDGNBVGY3TQOJQ')
+  assert.equal(importTransports.get(migrated.id), 'prefer_websocket')
+  assert.deepEqual(source, original)
+  check('Post-change import uses a fresh workspace and user identity, inherits settings, and retries review only when no duplicate account exists')
+  const merged = proxyAccount('email_platform_source_merge')
+  Object.assign(merged, { name: merged.email, userId: 'same-user', platformIcon: 'icon', weight: 37, concurrencyLimit: 4,
+    modelAccess: { mode: 'all', models: [] }, quotaSettings: {}, autoUseQuotaCredits: false })
+  const mergeChange = { ...emailBody(merged.id), proxyUrl: '', sourceAccount: { id: merged.id, endpoint: merged.outboundProxyEndpoint }, newEmail: merged.id + '@bb.com' }
+  assert.equal((await request('email-begin', mergeChange)).status, 200)
+  await emailWait(mergeChange.requestId, r => r.step === 'email_code')
+  assert.equal((await request('email-code', { requestId: mergeChange.requestId, code: '445566' })).status, 200)
+  await emailWait(mergeChange.requestId, r => r.status === 'success')
+  const mergeImport = { requestId: randomUUID(), changeRequestId: mergeChange.requestId }
+  const expectedMerged = { ...structuredClone(merged), name: mergeChange.newEmail, email: mergeChange.newEmail, notes: mergeChange.newEmail + '----fixture-password----GEZDGNBVGY3TQOJQ' }
+  const countBeforeMerge = accounts.length
+  assert.equal((await request('import', mergeImport)).status, 200)
+  const mergedJob = await finishImport(mergeImport.requestId)
+  assert.equal(mergedJob.status, 'success', mergedJob.message)
+  assert.equal(mergedJob.accountId, merged.id)
+  assert.equal(accounts.length, countBeforeMerge)
+  assert.deepEqual(merged, expectedMerged)
+  check('An OAuth import that updates the same CPR row retains settings and verifies the new email and login notes')
+
+  // Reproduce a v0.14.47 review with an already committed OAuth result and missing notes.
+  const legacy = job(merged.id)
+  legacy.status = legacy.step = 'review'
+  const repair = { ...mergeImport, requestId: randomUUID(), repairJobId: legacy.requestId }
+  const startsBeforeRepair = starts.length
+  const updatesBeforeRepair = importUpdates.length
+  Object.assign(merged, { enabled: false, weight: 1, concurrencyLimit: null, groups: [], platformIcon: null, notes: 'manual notes' })
+  assert.equal((await request('import', repair)).status, 400)
+  merged.notes = ''
+  merged.email = 'unrelated@example.com'
+  assert.equal((await request('import', repair)).status, 400)
+  merged.email = mergeChange.newEmail
+  assert.equal((await request('import', { ...repair, repairJobId: migratedJob.requestId })).status, 400)
+  assert.equal(importUpdates.length, updatesBeforeRepair)
+  const expectedRepair = { ...structuredClone(merged), notes: expectedMerged.notes }
+  assert.equal((await request('import', repair)).status, 200)
+  assert.equal(job(merged.id).status, 'success')
+  assert.deepEqual(merged, expectedRepair)
+  assert.equal((await request('import', repair)).status, 200)
+  assert.equal(importUpdates.length, updatesBeforeRepair + 1)
+  assert.equal(starts.length, startsBeforeRepair)
+  assert.doesNotMatch(JSON.stringify(job(merged.id)), /fixture-password|GEZDGNBV/)
+  check('Legacy same-row review restores missing notes once with no OAuth replay or scheduling changes')
+  const directSource = proxyAccount('email_direct_source')
+  directSource.outboundProxyEndpoint = null
+  const directChange = { ...emailBody(directSource.id), proxyUrl: '', sourceAccount: { id: directSource.id, endpoint: '' }, newEmail: directSource.id + '@bb.com' }
+  const callsBeforeDirect = proxyCalls.length
+  assert.equal((await request('email-begin', directChange)).status, 200)
+  await emailWait(directChange.requestId, r => r.step === 'email_code')
+  assert.equal(proxyCalls.length, callsBeforeDirect)
+  await request('email-cancel', { requestId: directChange.requestId })
+  check('Account dialog enforces the configured target and exact original proxy or direct route, with confirmation-time checks')
   const platformEmail = { ...emailBody('email_platform'), proxyUrl: '', outboundProxyId: 'proxy_default' }
   assert.equal((await request('email-begin', platformEmail)).status, 200)
   await emailWait(platformEmail.requestId, r => r.step === 'email_code')
@@ -995,7 +1255,7 @@ try {
   assert.equal((await request('email-code', { requestId: cancelEmail.requestId, code: '445566' })).status, 400)
   await request('email-delete', { requestId: emailStart.requestId }); assert.equal(emailRecord(emailStart.requestId), undefined)
   check('Email records survive restart, pending confirmation becomes review, disabling kills the session, and completed records can be deleted')
-  assert.deepEqual((await request('email-settings', { emailSuffix: '' })).value, { emailSuffix: '' })
+  assert.deepEqual((await request('email-settings', { emailSuffix: '' })).value, { ...mailApiSettings, emailSuffix: '' })
   assert.ok(records.get('email-changes').value.records.some(r => r.requestId === lostEmail.requestId && r.credentials))
   check('Clearing the saved suffix while disabled preserves existing email-change history and credentials')
 

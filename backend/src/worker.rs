@@ -33,26 +33,13 @@ pub struct Worker {
     pub started: u64,
     pub flow: String,
     pub snapshot: Value,
+    pub refresh_guard: Option<crate::recovery::RefreshGuard>,
     pub request_id: String,
 }
 pub enum LoginInput {
     EmailCode(String),
     Phone(String, u32),
     SmsCode(String),
-}
-
-pub fn sms_feedback(value: &Value) -> Option<String> {
-    let text = value["smsError"].as_str()?;
-    (text.starts_with("HTTP ")
-        && text.chars().count() <= 400
-        && !text.chars().any(char::is_control)
-        && !text.contains(['<', '>', '{', '}', '@'])
-        && !text.contains("://")
-        && !text
-            .as_bytes()
-            .windows(6)
-            .any(|w| w.iter().all(u8::is_ascii_digit)))
-    .then(|| text.to_owned())
 }
 
 impl Worker {
@@ -342,6 +329,15 @@ impl Runtime {
         self.ready = true;
         Ok(())
     }
+    pub fn omnimail_command(&mut self) -> Result<Command, PluginFault> {
+        #[cfg(debug_assertions)]
+        if let Some(command) = test_command() {
+            return Ok(command);
+        }
+        let mut command = self.python()?;
+        command.args(["-P", "-m", "omnimail"]);
+        Ok(command)
+    }
     fn command(&mut self) -> Result<Command, PluginFault> {
         #[cfg(debug_assertions)]
         if let Some(command) = test_command() {
@@ -458,7 +454,7 @@ impl Runtime {
                         if value["step"] == "import_phone" && data.step == "import_sms_sending" {
                             data.phone_attempt += 1;
                             data.sms_error =
-                                Some(sms_feedback(&value).unwrap_or_else(|| "短信发送失败".into()));
+                                Some(crate::diagnostics::message(&value, "短信发送失败"));
                         }
                         data.step = match value["step"].as_str() {
                             Some("session") => "session",
@@ -522,6 +518,7 @@ impl Runtime {
             started: crate::host::now(),
             flow,
             snapshot,
+            refresh_guard: None,
             request_id,
         })
     }

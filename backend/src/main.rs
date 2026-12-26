@@ -8,6 +8,7 @@ mod host;
 mod importing;
 mod logout;
 mod metrics;
+mod omnimail;
 mod proxies;
 mod proxy_http;
 mod recovery;
@@ -34,6 +35,8 @@ const JOB_TIMEOUT_MS: u64 = 420000;
 #[serde(rename_all = "camelCase")]
 struct Job {
     request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_request_id: Option<String>,
     account_id: String,
     status: String,
     step: String,
@@ -67,6 +70,7 @@ impl Job {
     fn queued(request_id: String, account_id: String, automatic: bool) -> Self {
         Self {
             request_id,
+            change_request_id: None,
             account_id,
             status: "queued".into(),
             step: "queued".into(),
@@ -181,7 +185,6 @@ impl Default for Queue {
 struct Manager {
     runtime: worker::Runtime,
     worker: Option<worker::Worker>,
-    last_sms_failure: Option<(String, String)>,
     recovered: bool,
     imports: std::collections::BTreeMap<String, importing::Import>,
     email_change: Option<email_change::Pending>,
@@ -302,6 +305,8 @@ fn registration() -> ManagementRegistration {
             ("GET", "api/email-changes"),
             ("GET", "api/email-settings"),
             ("POST", "api/email-settings"),
+            ("POST", "api/omnimail-check"),
+            ("POST", "api/omnimail-session"),
             ("POST", "api/email-begin"),
             ("POST", "api/email-code"),
             ("POST", "api/email-cancel"),
@@ -355,21 +360,40 @@ fn registration() -> ManagementRegistration {
 fn eligible(a: &Value) -> bool {
     a["provider"] == "openai" && a["authenticationKind"] == "oauth"
 }
-fn notes_valid(a: &Value) -> bool {
-    let Some(notes) = a["notes"].as_str() else {
-        return false;
-    };
-    let parts: Vec<_> = notes.trim().split("----").collect();
-    parts.len() == 3
-        && a["email"]
+fn login_from_notes(a: &Value) -> Result<(&str, &str), PluginFault> {
+    let invalid = || fault("请检查原账号备注，格式应为 原邮箱----密码----2FA 密钥");
+    let notes = a["notes"].as_str().ok_or_else(invalid)?;
+    let mut parts = notes.trim().split("----");
+    let email = parts.next().ok_or_else(invalid)?.trim();
+    let password = parts.next().ok_or_else(invalid)?;
+    let secret = parts.next().ok_or_else(invalid)?.trim();
+    if parts.next().is_some()
+        || !a["email"]
             .as_str()
-            .is_some_and(|email| parts[0].trim().eq_ignore_ascii_case(email))
-        && !parts[1].is_empty()
-        && !parts[2].trim().is_empty()
-        && !notes.contains(['\r', '\n', '\0'])
+            .is_some_and(|s| email.eq_ignore_ascii_case(s))
+        || password.is_empty()
+        || secret.is_empty()
+        || notes.contains(['\r', '\n', '\0'])
+    {
+        return Err(invalid());
+    }
+    Ok((password, secret))
+}
+fn notes_valid(a: &Value) -> bool {
+    login_from_notes(a).is_ok()
 }
 fn settings(a: &Value) -> Value {
-    json!({"id":a["id"],"email":a["email"],"name":a["name"],"enabled":a["enabled"],"notes":a["notes"],"groups":a["groups"],"proxy":a["outboundProxyEndpoint"],"proxyBinding":a["_proxyBinding"],"weight":a["weight"],"concurrencyLimit":a["concurrencyLimit"],"modelAccess":a["modelAccess"],"quotaLimits":a["quotaLimits"],"accountId":a["accountId"],"userId":a["userId"],"planType":a["planType"]})
+    // Snapshot configuration only. CPR's quota.windows contains live observations.
+    json!({
+        "id":a["id"], "email":a["email"], "name":a["name"], "enabled":a["enabled"],
+        "notes":a["notes"], "groups":a["groups"], "proxy":a["outboundProxyEndpoint"],
+        "proxyBinding":a["_proxyBinding"], "weight":a["weight"],
+        "concurrencyLimit":a["concurrencyLimit"], "modelAccess":a["modelAccess"],
+        "quotaLimits":a["quotaLimits"], "quotaSettings":a["quotaSettings"],
+        "autoUseQuotaCredits":a["autoUseQuotaCredits"], "scheduleDuty":a["scheduleDuty"],
+        "platformIcon":a["platformIcon"], "accountId":a["accountId"],
+        "userId":a["userId"], "planType":a["planType"]
+    })
 }
 fn require_idle(a: &Value) -> Result<(), PluginFault> {
     match a["capacity"]["usedSlots"].as_u64() {
@@ -382,7 +406,7 @@ fn require_idle(a: &Value) -> Result<(), PluginFault> {
         )),
     }
 }
-async fn detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
+async fn account_detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
     let data = admin(
         host,
         "GET",
@@ -390,10 +414,14 @@ async fn detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
         None,
     )
     .await?;
-    let mut a = data["account"].clone();
+    let a = data["account"].clone();
     if a["id"] != id || !eligible(&a) {
         return Err(fault("该账号不是适用的 OpenAI OAuth 账号"));
     }
+    Ok(a)
+}
+async fn detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
+    let mut a = account_detail(host, id).await?;
     let reply = host
         .call(
             "host.auth.get_runtime",
@@ -451,6 +479,8 @@ async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
 }
 fn protocol_error(code: &str) -> &'static str {
     match code {
+        "account" => "上游报告账号状态异常",
+        "phone" => "手机验证未完成",
         "credentials" => "备注格式、邮箱或 2FA 密钥无效",
         "password" => "邮箱或密码错误，请检查原账号备注",
         "mfa" => "2FA 流程未完成，协议未提供具体原因，不能仅凭此提示判断密钥错误",
@@ -494,14 +524,6 @@ impl Manager {
                         job["phoneAttempt"] = json!(output.phone_attempt);
                     }
                 }
-            } else if job["status"] == "failed"
-                && let Some((id, error)) = &self.last_sms_failure
-                && job["requestId"] == *id
-            {
-                job["message"] = json!(format!(
-                    "{} · OpenAI · {error}",
-                    job["message"].as_str().unwrap_or_default()
-                ));
             }
         }
         Ok(())
@@ -567,21 +589,16 @@ impl Manager {
         }
         if self.worker.is_none() {
             let _ = degrade_cycle::tick(host, &queue).await;
-            // 闭环 tick 可能已入队并保存队列，必须同步最新 version，
-            // 否则下面 start_queued 用旧 expected_version 保存会冲突，
-            // 排队任务永远启动不了（第二个退登任务卡在「退登中」）
             let refreshed = host::load(host).await?;
             queue = refreshed.0;
             version = refreshed.1;
         }
-        if self.worker.is_none() {
-            // 自动扫描失败不能阻断已排队任务的启动：扫描下轮重试，
-            // 队列里已有的任务（手动/闭环入队）照常串行启动
-            if let Ok(true) = automation::scan(host, &mut queue).await {
-                host::save(host, &queue, version).await?;
-                let loaded = host::load(host).await?;
-                return self.start_queued(host, loaded.0, loaded.1).await;
-            }
+        if self.worker.is_none()
+            && let Ok(true) = automation::scan(host, &mut queue).await
+        {
+            host::save(host, &queue, version).await?;
+            let loaded = host::load(host).await?;
+            return self.start_queued(host, loaded.0, loaded.1).await;
         }
         if let Some(current) = self.worker.as_mut()
             && queue
@@ -620,12 +637,6 @@ impl Manager {
                 if job.kind == "logout" {
                     logout::finish(host, job, &current, &output).await;
                 } else if job.kind == "import" {
-                    if output["event"] == "error"
-                        && output["diagnostic"]["stage"] == "phone_send"
-                        && let Some(error) = worker::sms_feedback(&output)
-                    {
-                        self.last_sms_failure = Some((job.request_id.clone(), error));
-                    }
                     importing::finish(host, job, &current, &output).await;
                 } else if job.kind == "workspace" && output["event"] != "error" {
                     if output["event"] == "workspace_choices" {
@@ -704,8 +715,20 @@ impl Manager {
                         host::save(host, &queue, version).await?;
                         return Ok(());
                     }
-                    match recovery::commit(host, &job.account_id, &current.snapshot, &output).await
-                    {
+                    let initial_revision = current.snapshot["credentialRevision"].clone();
+                    let result = recovery::commit(
+                        host,
+                        &job.account_id,
+                        &mut current.snapshot,
+                        &output,
+                        current.refresh_guard.as_ref(),
+                    )
+                    .await;
+                    let checked_revision = &current.snapshot["credentialRevision"];
+                    if *checked_revision != initial_revision {
+                        job.log(&format!("宿主刷新延期，凭据内容未变，写回校验版本从 {initial_revision} 更新为 {checked_revision}"));
+                    }
+                    match result {
                         Ok((receipt_error, verified)) => {
                             if let Some(reason) = receipt_error {
                                 job.log(&format!("{reason}，已读回核实本次授权凭据"));
@@ -813,9 +836,6 @@ impl Manager {
             }
             let _ = degrade_cycle::on_job_finished(host, &finished_clone).await;
             if self.worker.is_none() {
-                // 本轮任务已结束：立刻串行启动下一个排队任务，
-                // 不等下一轮 RECONCILE（间隔内状态机会一直显示「退登中」）
-                // 保存后 version 已变化，重新加载再启动
                 let loaded = host::load(host).await?;
                 return self.start_queued(host, loaded.0, loaded.1).await;
             }
@@ -875,17 +895,22 @@ impl Manager {
                     return Err(fault("账号已不再异常，跳过凭据版本冲突重试"));
                 }
                 let proxy=proxies::account_route(&a)?;
+                let guard = if job.automatic && job.kind == "reauth" && a["status"] == "error"
+                    && a["_credentialState"] == "ready" && a["userId"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    recovery::refresh_guard(host, &job.account_id, &a).await
+                } else { None };
                 let start=admin(host,"POST","/api/admin/accounts/oauth/start",Some(json!({"provider":"openai","name":a["name"],"accountId":a["id"]}))).await?;
                 let flow=start["flowId"].as_str().ok_or_else(||fault("RS 授权流程无效"))?.to_owned();
                 let input=json!({"mode":"reauth","emailCodePolicy":queue.email_code_policy,"notes":a["notes"],"email":a["email"],"authorizationUrl":start["authorizationUrl"],"accountId":a["accountId"],"userId":a["userId"],"forceWorkspaceId":job.force_workspace_id,"forceFree":job.free_fallback,"detectWorkspaces":job.kind == "workspace","requireOriginalWorkspace":job.selection_original_workspace_id.is_some() && job.force_workspace_id.is_none()});
-                self.runtime.start(input,proxy,flow,json!({"settings":settings(&a),"credentialRevision":a["_credentialRevision"],"scheduling":queue.scheduling}),job.request_id.clone()).await
+                let mut worker = self.runtime.start(input,proxy,flow,json!({"settings":settings(&a),"credentialRevision":a["_credentialRevision"],"scheduling":queue.scheduling}),job.request_id.clone()).await?;
+                worker.refresh_guard = guard;
+                Ok(worker)
             }.await;
             match result {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => {
                     let (mut latest, version) = host::load(host).await?;
-                    // 按 request_id 定位：重载后下标可能已变化，
-                    // 按旧下标会误伤其他任务并让本任务永远 running
                     if let Some(job) = latest.jobs.iter_mut().find(|j| j.request_id == request_id) {
                         let status = if job.kind == "logout" {
                             "review"
@@ -895,8 +920,6 @@ impl Manager {
                         job.finish(status, &error.message);
                     }
                     host::save(host, &latest, version).await?;
-                    // 启动失败的任务已终结，立刻尝试下一个排队任务，
-                    // 避免一个坏任务堵住整个队列（含闭环退登）
                     let loaded = host::load(host).await?;
                     return Box::pin(self.start_queued(host, loaded.0, loaded.1)).await;
                 }
@@ -1304,6 +1327,7 @@ async fn handle(
             }
             queue.jobs.push(Job {
                 request_id: key,
+                change_request_id: None,
                 account_id: source.account_id,
                 status: "queued".into(),
                 step: "queued".into(),
@@ -1367,7 +1391,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = Arc::new(Mutex::new(Manager {
         runtime: worker::Runtime::new(),
         worker: None,
-        last_sms_failure: None,
         recovered: false,
         imports: Default::default(),
         email_change: None,
@@ -1378,7 +1401,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .management(registration(), move |call| {
             let manager = Arc::clone(&manager);
             async move {
-                let result = handle(&mut *manager.lock().await, call).await;
+                let result = if matches!(
+                    call.request.path.as_str(),
+                    "api/omnimail-check" | "api/omnimail-session"
+                ) {
+                    omnimail::check(manager, call).await
+                } else {
+                    handle(&mut *manager.lock().await, call).await
+                };
                 let (status, value) = match result {
                     Ok(value) => (200, value),
                     Err(error) => (400, json!({"error":{"message":error.message}})),
@@ -1419,6 +1449,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpr_account_config_is_distinct_from_live_quota() {
+        let source = json!({
+            "quotaSettings":{"weekly":90}, "autoUseQuotaCredits":false,
+            "quota":{"windows":[{"groupDeniedUntil":null}]}
+        });
+        let mut observed = source.clone();
+        observed["quota"]["windows"][0]["groupDeniedUntil"] = json!("2026-12-25T10:00:00Z");
+        assert_eq!(settings(&source), settings(&observed));
+        for (field, value) in [
+            ("quotaSettings", json!({"weekly":80})),
+            ("autoUseQuotaCredits", json!(true)),
+            ("platformIcon", json!("example")),
+            ("scheduleDuty", json!({})),
+        ] {
+            let mut changed = source.clone();
+            changed[field] = value;
+            assert_ne!(settings(&source), settings(&changed), "{field}");
+        }
+    }
 
     #[test]
     fn idle_check_distinguishes_active_requests_from_unknown_capacity() {

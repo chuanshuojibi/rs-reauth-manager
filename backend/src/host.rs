@@ -77,9 +77,7 @@ pub async fn load(host: &HostClient) -> Result<(crate::Queue, Option<u64>), Plug
             if let Some(config) = value.get_mut("automation").and_then(Value::as_object_mut)
                 && let Some(hours) = config.remove("cooldownHours")
             {
-                let hours = hours
-                    .as_u64()
-                    .filter(|h| (1..=168).contains(h))
+                let hours = hours.as_u64().filter(|h| (1..=168).contains(h))
                     .ok_or_else(|| fault("旧版冷却时间无效"))?;
                 config.entry("cooldownMinutes").or_insert(json!(hours * 60));
             }
@@ -145,10 +143,12 @@ pub async fn admin(
     if !(200..300).contains(&reply.status) || value["code"] != 200 {
         // 上游正文可能包含凭据或回调，不直接透传到页面
         let code = value["code"].as_u64().unwrap_or_default();
-        return Err(fault(&format!(
+        let mut error = fault(&format!(
             "RS 操作失败（HTTP {} / {}），请检查原账号授权状态",
             reply.status, code
-        )));
+        ));
+        error.http_status = Some(reply.status);
+        return Err(error);
     }
     value
         .get("data")

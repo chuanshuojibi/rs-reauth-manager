@@ -40,3 +40,11 @@ def validate_page_resources(source, resources, entry="web/index.html"):
     parser = PageParser(convert_charrefs=True)
     parser.feed(source)
     parser.close()
+
+
+if __name__ == "__main__":
+    import json
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    manifest = json.loads((root / "plugin.json").read_text())
+    validate_page_resources((root / "frontend/dist/index.html").read_text(), manifest["resources"])

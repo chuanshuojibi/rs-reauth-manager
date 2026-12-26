@@ -14,15 +14,23 @@ concurrency:
 
 jobs:
   release:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: '1'
       RAYON_NUM_THREADS: '1'
       UV_THREADPOOL_SIZE: '1'
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the release commit belongs to main
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor HEAD origin/main
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -44,6 +52,8 @@ jobs:
           key: release-linux-${{ hashFiles('backend/Cargo.lock', 'rust-toolchain.toml', 'protocol/requirements-linux.txt', 'scripts/prepare_runtime.py') }}
           restore-keys: release-linux-
       - name: Build, package and check on one CPU
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cpu=$(python -c 'import os; print(min(os.sched_getaffinity(0)))')
           taskset -c "$cpu" bash scripts/ci-release.sh
@@ -55,8 +65,10 @@ jobs:
             verification/artifact.json
           if-no-files-found: error
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.tar.gz.sha256 \
-            --verify-tag --title "账号重新授权 $GITHUB_REF_NAME · CPR 3.59.0" \
+            --verify-tag --title "账号重新授权 $GITHUB_REF_NAME · CPR 3.70.0-rc.2 至 3.70.0" \
             --notes-file .cache/release-notes.md --latest

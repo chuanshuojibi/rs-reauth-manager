@@ -1,6 +1,6 @@
 export interface AccountGroup { id: string; name: string }
 export interface Account { id: string; name: string; email: string | null; enabled: boolean; planType: string | null; status: string; accessTokenExpiresAt: string | null; proxy: string | null; notesValid: boolean; groups: AccountGroup[]; workspaceId?: string | null }
-export interface Job { kind?: string; smsError?: string; phoneAttempt?: number; label?: string; automatic?: boolean; requestId: string; accountId: string; status: string; step: string; message: string; startedAt: number | null; finishedAt: number | null; workspaceChoices?: { id: string; name?: string }[]; forceWorkspaceId?: string | null; logs?: { at: number; message: string }[] }
+export interface Job { changeRequestId?: string; kind?: string; smsError?: string; phoneAttempt?: number; label?: string; automatic?: boolean; requestId: string; accountId: string; status: string; step: string; message: string; startedAt: number | null; finishedAt: number | null; workspaceChoices?: { id: string; name?: string }[]; forceWorkspaceId?: string | null; logs?: { at: number; message: string }[] }
 export interface Bridge { readonly version: 2; readonly theme: 'light' | 'dark'; request(input: { method: 'GET' | 'POST'; path: string; contentType?: string; body?: string }): Promise<{ status: number; contentType: string; body: ArrayBuffer }> }
 declare global { interface Window { codexProxyPlugin?: Bridge } }
 
@@ -34,8 +34,12 @@ export interface ImportRequest {
 }
 export interface ImportProxy { id: string; name: string; endpoint: string; enabled: boolean; hasAuthentication: boolean; accountCount?: number | null }
 export interface Options { groups: AccountGroup[]; proxies: ImportProxy[] }
-export interface EmailChangeRequest { requestId: string; email: string; password: string; totpSecret: string; newEmail: string; proxyUrl: string; outboundProxyId?: string }
+export type EmailChangeRequest = { requestId: string; email: string; newEmail: string; proxyUrl: string; outboundProxyId?: string } & (
+  | { sourceAccount: { id: string; endpoint: string } }
+  | { password: string; totpSecret: string }
+)
 export interface EmailChangeRecord {
+  sourceAccountId?: string | null
   requestId: string; email: string; newEmail: string; status: 'running' | 'verifying' | 'success' | 'failed' | 'review' | 'interrupted' | 'cancelled'
   step: string; message: string; createdAt: number; hasCredentials: boolean; logs?: { at: number; message: string }[]
 }

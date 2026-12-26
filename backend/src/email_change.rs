@@ -18,17 +18,50 @@ use tokio::io::AsyncWriteExt;
 pub struct Begin {
     request_id: String,
     email: String,
+    #[serde(default)]
     password: String,
+    #[serde(default)]
     totp_secret: String,
     new_email: String,
     proxy_url: String,
     #[serde(default)]
     outbound_proxy_id: String,
+    source_account: Option<SourceAccount>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceAccount {
+    id: String,
+    endpoint: String,
+}
+
+async fn source_route(
+    host: &HostClient,
+    id: &str,
+    email: &str,
+) -> Result<(crate::proxies::Route, Value, Value), PluginFault> {
+    let mut account = crate::account_detail(host, id).await?;
+    if !account["email"]
+        .as_str()
+        .is_some_and(|current| current.eq_ignore_ascii_case(email))
+    {
+        return Err(fault("原账号邮箱已变化，请刷新账号列表"));
+    }
+    account["_proxyBinding"] = crate::proxies::binding(host, &account).await?;
+    let route = crate::proxies::account_route(&account)?;
+    let snapshot = json!({
+        "endpoint": crate::proxies::endpoint(&account)?.unwrap_or_default(),
+        "binding": account["_proxyBinding"],
+    });
+    Ok((route, snapshot, account))
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
     request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_account_id: Option<String>,
     email: String,
     new_email: String,
     status: String,
@@ -102,8 +135,12 @@ async fn save(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     email_suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    omni_mail_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    omni_mail_timeout_seconds: Option<u8>,
 }
-fn normalize_suffix(value: &str) -> Result<String, PluginFault> {
+pub(crate) fn normalize_suffix(value: &str) -> Result<String, PluginFault> {
     let suffix = value
         .trim()
         .strip_prefix('@')
@@ -157,6 +194,17 @@ pub async fn settings(host: &HostClient, payload: Option<&[u8]>) -> Result<Value
     let mut request: Settings =
         serde_json::from_slice(payload).map_err(|_| fault("邮箱后缀设置格式无效"))?;
     request.email_suffix = normalize_suffix(&request.email_suffix)?;
+    request.omni_mail_timeout_seconds = request
+        .omni_mail_timeout_seconds
+        .or(saved.omni_mail_timeout_seconds);
+    if let Some(seconds) = request.omni_mail_timeout_seconds {
+        crate::omnimail::validate_timeout(seconds)?;
+    }
+    request.omni_mail_host = match request.omni_mail_host {
+        None => saved.omni_mail_host,
+        Some(host) if host.trim().is_empty() => None,
+        Some(host) => Some(crate::omnimail::normalize_host(&host)?),
+    };
     let reply = host.call("host.state.put", json!({"namespace":"reauth-manager","key":"email-settings","value":request,"expected_version":version}), vec![]).await.map_err(|e| e.into_plugin_fault())?;
     let _: StatePutResult =
         serde_json::from_value(reply.result).map_err(|_| fault("邮箱后缀设置保存失败"))?;
@@ -192,9 +240,25 @@ pub async fn recover(host: &HostClient) -> Result<(), PluginFault> {
 pub async fn list(host: &HostClient) -> Result<Value, PluginFault> {
     let (records, _) = load(host).await?;
     Ok(
-        json!({"records": records.iter().rev().map(|r| json!({"requestId":r.request_id,"email":r.email,"newEmail":r.new_email,"status":r.status,"step":r.step,"message":r.message,"createdAt":r.created_at,"hasCredentials":r.credentials.is_some(),"logs":r.logs})).collect::<Vec<_>>()}),
+        json!({"records": records.iter().rev().map(|r| json!({"requestId":r.request_id,"sourceAccountId":r.source_account_id,"email":r.email,"newEmail":r.new_email,"status":r.status,"step":r.step,"message":r.message,"createdAt":r.created_at,"hasCredentials":r.credentials.is_some(),"logs":r.logs})).collect::<Vec<_>>()}),
     )
 }
+pub(crate) async fn import_source(
+    host: &HostClient,
+    change_id: &str,
+) -> Result<(String, String, String, Option<String>), PluginFault> {
+    let record = load(host)
+        .await?
+        .0
+        .into_iter()
+        .find(|r| r.request_id == change_id && r.status == "success")
+        .ok_or_else(|| fault("仅支持已确认成功的换绑记录"))?;
+    let id = record
+        .source_account_id
+        .ok_or_else(|| fault("换绑记录没有关联原账号"))?;
+    Ok((id, record.email, record.new_email, record.credentials))
+}
+
 fn valid_email(value: &str) -> bool {
     value.len() <= 254
         && value.split('@').count() == 2
@@ -202,6 +266,18 @@ fn valid_email(value: &str) -> bool {
         && !value.contains("----")
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
+async fn verify_target(host: &HostClient, email: &str, new_email: &str) -> Result<(), PluginFault> {
+    let suffix = normalize_suffix(&load_settings(host).await?.0.email_suffix)?;
+    if suffix.is_empty() {
+        return Err(fault("请先在一键换绑配置中保存邮箱后缀"));
+    }
+    let (local, _) = email.split_once('@').ok_or_else(|| fault("原邮箱无效"))?;
+    if new_email != format!("{local}@{suffix}") {
+        return Err(fault("新邮箱与一键换绑配置不一致，请核对后缀并重新发起"));
+    }
+    Ok(())
+}
+
 pub async fn begin(
     manager: &mut Manager,
     host: &HostClient,
@@ -211,30 +287,12 @@ pub async fn begin(
         serde_json::from_slice(payload).map_err(|_| fault("换绑参数格式无效"))?;
     request.email = request.email.trim().into();
     request.new_email = request.new_email.trim().into();
-    request.totp_secret = request.totp_secret.trim().to_uppercase().replace(' ', "");
     if uuid::Uuid::parse_str(&request.request_id).is_err()
         || !valid_email(&request.email)
         || !valid_email(&request.new_email)
         || request.email.eq_ignore_ascii_case(&request.new_email)
-        || request.password.is_empty()
-        || request.password.contains("----")
-        || request.password.chars().any(char::is_control)
-        || request.totp_secret.is_empty()
-        || !request
-            .totp_secret
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c) || c == b'=')
     {
-        return Err(fault(
-            "请检查新旧邮箱、密码和 Base32 2FA 密钥，新旧邮箱不能相同",
-        ));
-    }
-    let credentials = format!(
-        "{}----{}----{}",
-        request.new_email, request.password, request.totp_secret
-    );
-    if credentials.len() > 2000 {
-        return Err(fault("登录资料过长"));
+        return Err(fault("请检查新旧邮箱，新旧邮箱不能相同"));
     }
     if !request.proxy_url.is_empty() {
         let p = url::Url::parse(&request.proxy_url).map_err(|_| fault("代理地址无效"))?;
@@ -275,8 +333,25 @@ pub async fn begin(
     }) {
         return Err(fault("该邮箱已有成功或待核对记录，请先检查历史记录"));
     }
-    manager.runtime.prepare().await?;
-    let (proxy, proxy_snapshot) = if request.outbound_proxy_id.is_empty() {
+    let (proxy, proxy_snapshot) = if let Some(source) = &request.source_account {
+        if source.id.is_empty()
+            || source.id.len() > 256
+            || source.id.chars().any(char::is_control)
+            || !request.proxy_url.is_empty()
+            || !request.outbound_proxy_id.is_empty()
+        {
+            return Err(fault("从账号列表换绑只能沿用原账号出站设置"));
+        }
+        verify_target(host, &request.email, &request.new_email).await?;
+        let (route, snapshot, account) = source_route(host, &source.id, &request.email).await?;
+        if snapshot["endpoint"] != source.endpoint {
+            return Err(fault("原账号代理已变化，请刷新账号列表后重试"));
+        }
+        let (password, secret) = crate::login_from_notes(&account)?;
+        request.password = password.into();
+        request.totp_secret = secret.into();
+        (route, snapshot)
+    } else if request.outbound_proxy_id.is_empty() {
         (
             crate::proxies::Route::Local(request.proxy_url.clone()),
             Value::Null,
@@ -285,7 +360,32 @@ pub async fn begin(
         crate::importing::resolve_login_proxy(host, &request.outbound_proxy_id, &request.proxy_url)
             .await?
     };
+    request.totp_secret = request.totp_secret.trim().to_uppercase().replace(' ', "");
+    if request.password.is_empty()
+        || request.password.contains("----")
+        || request.password.chars().any(char::is_control)
+        || request.totp_secret.is_empty()
+        || !request
+            .totp_secret
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c) || c == b'=')
+    {
+        return Err(fault(if request.source_account.is_some() {
+            "请检查原账号备注中的密码和 Base32 2FA 密钥"
+        } else {
+            "请检查密码和 Base32 2FA 密钥"
+        }));
+    }
+    let credentials = format!(
+        "{}----{}----{}",
+        request.new_email, request.password, request.totp_secret
+    );
+    if credentials.len() > 2000 {
+        return Err(fault("登录资料过长"));
+    }
+    manager.runtime.prepare().await?;
     records.push(Record {
+        source_account_id: request.source_account.map(|source| source.id),
         request_id: request.request_id.clone(),
         email: request.email.clone(),
         new_email: request.new_email.clone(),
@@ -455,6 +555,41 @@ struct Action {
     #[serde(default)]
     code: String,
 }
+pub async fn mail_target(
+    manager: &Manager,
+    host: &HostClient,
+    id: &str,
+    site: &str,
+) -> Result<(String, u64, u8), PluginFault> {
+    if !manager
+        .email_change
+        .as_ref()
+        .is_some_and(|p| p.worker.request_id == id)
+        || !host::load(host).await?.0.enabled
+    {
+        return Err(fault("没有进行中的换绑会话"));
+    }
+    let (settings, _) = load_settings(host).await?;
+    let (records, _) = load(host).await?;
+    let record = records
+        .iter()
+        .find(|r| r.request_id == id && r.status == "running" && r.step == "email_code")
+        .ok_or_else(|| fault("当前换绑会话无需验证码"))?;
+    if settings.omni_mail_host.as_deref() != Some(site)
+        || !record
+            .new_email
+            .rsplit_once('@')
+            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(&settings.email_suffix))
+    {
+        return Err(fault("OmniMail 授权站点或收件域名与换绑配置不符"));
+    }
+    Ok((
+        record.new_email.clone(),
+        record.created_at,
+        settings.omni_mail_timeout_seconds.unwrap_or(5),
+    ))
+}
+
 pub async fn action(
     manager: &mut Manager,
     host: &HostClient,
@@ -502,7 +637,13 @@ pub async fn action(
     if !host::load(host).await?.0.enabled {
         return Err(fault("插件已关闭"));
     }
-    if !pending.proxy_snapshot.is_null() {
+    if let Some(id) = &records[index].source_account_id {
+        verify_target(host, &records[index].email, &records[index].new_email).await?;
+        let (_, current, _) = source_route(host, id, &records[index].email).await?;
+        if current != pending.proxy_snapshot {
+            return Err(fault("原账号代理已变化，请取消会话后重新发起"));
+        }
+    } else if !pending.proxy_snapshot.is_null() {
         let proxies = crate::importing::options(host).await?;
         if !proxies["proxies"].as_array().is_some_and(|items| {
             items.iter().any(|p| {

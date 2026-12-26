@@ -1,0 +1,204 @@
+"""OmniMail HTTPS adapter for domain checks and scoped email change verification."""
+import http.client
+import ipaddress
+import json
+import re
+import socket
+import ssl
+import sys
+import time
+from urllib.parse import urlencode
+
+MAX_BYTES = 256 * 1024
+
+
+def valid_name(value):
+    return (isinstance(value, str) and 1 < len(value) <= 253 and "." in value
+            and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*", value.rsplit(".", 1)[1])
+            and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                    for label in value.split(".")))
+
+
+def public_address(host):
+    for family, _, _, _, address in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(address[0])
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            continue
+        if family == socket.AF_INET6:
+            if (ip not in ipaddress.ip_network("2000::/3") or ip.sixtofour or ip.teredo
+                    or ip in ipaddress.ip_network("2001::/23")):
+                continue
+        elif family != socket.AF_INET or ip in ipaddress.ip_network("192.0.0.0/24"):
+            continue
+        return str(ip)
+    raise PermissionError()
+
+
+class PublicHTTPS(http.client.HTTPSConnection):
+    def connect(self):
+        # Connect only to the screened numeric address. Verify TLS against the original name.
+        with socket.create_connection((public_address(self.host), 443), self.timeout) as raw:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def catalog_fields(data, authenticated):
+    """Reduce the private pipe to typed fields. Rust owns catalog policy."""
+    if not isinstance(data, dict):
+        raise ValueError()
+    if not authenticated:
+        interval = data.get("mailRefreshInterval")
+        if type(interval) is not int or not 0 <= interval <= 2**32 - 1:
+            raise ValueError()
+        return {"mailRefreshInterval": interval}
+    rows = data.get("domains")
+    if not isinstance(rows, list):
+        raise ValueError()
+    domains = []
+    for row in rows:
+        if not isinstance(row, dict) or not valid_name(row.get("name")) or type(row.get("isActive")) is not bool:
+            raise ValueError()
+        if row["isActive"]:
+            domains.append(row["name"])
+    return {"domains": domains}
+
+
+class RequestError(Exception):
+    def __init__(self, kind, **details):
+        self.result = {"error": kind, **details}
+
+
+def request(params, path, *, token=None, payload=None):
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    conn = PublicHTTPS(params["host"], timeout=params["timeoutSeconds"], context=ssl.create_default_context())
+    try:
+        if payload is None:
+            conn.request("GET", path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            conn.request("POST", path, body=json.dumps(payload).encode(), headers=headers)
+        with conn.getresponse() as response:
+            if response.status != 200 and not (path == "/api/auth/token" and response.status == 201):
+                if path == "/api/auth/token" and response.status in (400, 401, 403, 422):
+                    raise RequestError("login")
+                raise RequestError("http", status=response.status)
+            if response.headers.get_content_type() != "application/json":
+                raise ValueError()
+            raw = response.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                raise RequestError("limit")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError()
+            return data
+    finally:
+        conn.close()
+
+
+def password_domains(params):
+    login = params["login"]
+    issued = request(params, "/api/auth/token", payload=login)
+    access = issued.get("accessToken")
+    refresh = issued.get("refreshToken")
+    valid_access = isinstance(access, str) and re.fullmatch(r"om_at_[A-Za-z0-9_-]{1,1024}", access)
+    valid_refresh = isinstance(refresh, str) and re.fullmatch(r"om_rt_[A-Za-z0-9_-]{1,1024}", refresh)
+    retained = False
+    try:
+        if not valid_access or issued.get("tokenType", "Bearer") != "Bearer":
+            raise RequestError("format")
+        result = catalog_fields(request(params, "/api/domains", token=access), True)
+        if params.get("remember") and "domains" in result:
+            if not valid_refresh:
+                raise RequestError("format")
+            result.update(accessToken=access, refreshToken=refresh)
+            retained = True
+        return result
+    finally:
+        if not retained:
+            try:
+                if valid_refresh:
+                    result = request(params, "/api/auth/token/revoke", payload={"refreshToken": refresh})
+                elif valid_access:
+                    result = request(params, "/api/logout", token=access, payload={})
+                else:
+                    raise RequestError("session")
+                if result.get("ok") is not True:
+                    raise RequestError("session")
+            except (RequestError, OSError, http.client.HTTPException, ValueError, RecursionError):
+                raise RequestError("session") from None
+
+def inbox_code(params, token):
+    address = params["mailbox"].lower()
+    since = max(params["since"] // 1000, int(time.time()) - 600)
+    query = urlencode({"folder": "inbox", "mailbox": address, "limit": 30})
+    rows = request(params, "/api/messages?" + query, token=token)["messages"]
+    if not isinstance(rows, list):
+        raise ValueError()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("senderAddress"), str):
+            continue
+        if (str(row.get("mailboxAddress")).lower() != address
+                or not re.fullmatch(r"[^@\s]+@(?:[a-z0-9-]+\.)*openai\.com", row["senderAddress"].lower())
+                or type(row.get("date")) is not int
+                or not since <= row["date"] // 1000 <= int(time.time()) + 30):
+            continue
+        text = str(row.get("subject", "")) + " " + str(row.get("preview", ""))
+        if not re.search(r"\b(?:code|verify|verification)\b|验证码|驗證碼", text, re.I):
+            continue
+        codes = set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", text))
+        if not codes and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", str(row.get("id", ""))):
+            detail = request(params, "/api/messages/" + str(row["id"]), token=token)["message"]
+            if str(detail.get("mailboxAddress")).lower() != address:
+                raise ValueError()
+            codes.update(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", detail.get("text", "")))
+        return {"code": codes.pop() if len(codes) == 1 else ""}
+    return {"code": ""}
+
+
+
+def check(params):
+    if not valid_name(params["host"]):
+        return {"error": "invalid"}
+    if "refreshToken" in params:
+        refresh = params["refreshToken"]
+        if not re.fullmatch(r"om_rt_[A-Za-z0-9_-]{1,1024}", refresh):
+            return {"error": "invalid"}
+        action = "revoke" if params.get("revoke") else "refresh"
+        result = request(params, "/api/auth/token/" + action, payload={"refreshToken": refresh})
+        if action == "revoke":
+            return {"ok": result.get("ok") is True}
+        return {"accessToken": result["accessToken"], "refreshToken": result["refreshToken"]}
+    if "login" in params:
+        if "accessToken" in params:
+            return {"error": "invalid"}
+        return password_domains(params)
+    if "accessToken" in params:
+        token = params["accessToken"]
+        if not isinstance(token, str) or not re.fullmatch(r"om_at_[A-Za-z0-9_-]{1,1024}", token):
+            return {"error": "invalid"}
+        if "mailbox" in params:
+            return inbox_code(params, token)
+        return catalog_fields(request(params, "/api/domains", token=token), True)
+    return catalog_fields(request(params, "/api/config"), False)
+
+
+def run(params):
+    try:
+        return check(params)
+    except RequestError as error:
+        return error.result
+    except PermissionError:
+        return {"error": "address"}
+    except ssl.SSLError:
+        return {"error": "tls"}
+    except TimeoutError:
+        return {"error": "timeout"}
+    except (OSError, http.client.HTTPException):
+        return {"error": "network"}
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return {"error": "format"}
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(json.load(sys.stdin))))

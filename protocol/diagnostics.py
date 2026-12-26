@@ -24,6 +24,9 @@ STAGES = {
     '/api/auth/session': 'web_session',
 }
 REASONS = {
+    'account_deactivated': ('account', 'account_deactivated'),
+    'account_deleted': ('account', 'account_deleted'),
+    'account_banned': ('account', 'account_banned'),
     'invalid_username_or_password': ('password', 'password_rejected'),
     'mfa_totp_secret_required': ('mfa', 'mfa_secret_missing'),
     'mfa_totp_factor_not_available': ('mfa', 'mfa_factor_missing'),
@@ -33,9 +36,6 @@ REASONS = {
     'mfa_primary_factor_required': ('human', 'primary_factor_required'),
     'phone_required': ('human', 'phone_required'),
     'phone_challenge_invalid': ('human', 'phone_challenge_invalid'),
-    'phone_send_failed': ('human', 'phone_send_failed'),
-    'phone_verify_failed': ('human', 'phone_verify_failed'),
-    'phone_forbidden': ('human', 'phone_forbidden'),
     'add_phone_requires_sms_client': ('human', 'phone_required'),
     'session_login_required': ('human', 'session_login_required'),
     'email_otp_requires_mail_client': ('human', 'email_code_required'),
@@ -56,9 +56,6 @@ REASONS = {
     'state': ('state', 'state_mismatch'),
     'workspace': ('workspace', 'workspace_unmatched'),
     'fallback_identity': ('fallback_identity', 'identity_unconfirmed'),
-    'account_deactivated': ('account', 'account_deactivated'),
-    'account_deleted': ('account', 'account_deactivated'),
-    'user_deactivated': ('account', 'account_deactivated'),
 }
 
 
@@ -91,8 +88,45 @@ def stage_for_url(url):
     return 'unknown'
 
 
-def sms_send_failure(status, body, secrets):
-    """Only display structured API errors. Never fall back to raw HTTP content."""
+# Only these fixed enums may leave the protocol process. Never forward free text.
+PHONE_CODES = {
+    'invalid_phone_number': 'phone_number_invalid',
+    'phone_number_invalid': 'phone_number_invalid',
+    'phone_number_in_use': 'phone_number_in_use',
+    'phone_max_usage_exceeded': 'phone_max_usage_exceeded',
+    'phone_recently_used': 'phone_recently_used',
+    'phone_carrier_unknown': 'phone_carrier_unknown',
+    'voip_phone_disallowed': 'phone_voip_disallowed',
+    'phone_voip_disallowed': 'phone_voip_disallowed',
+    'landline_disallowed': 'phone_landline_disallowed',
+    'landline_not_supported': 'phone_landline_disallowed',
+    'phone_number_not_supported': 'phone_unsupported',
+    'phone_suspended': 'phone_suspended',
+    'phone_account_conflict': 'phone_account_conflict',
+    'add_phone_method_not_available': 'phone_method_unavailable',
+    'fraud_guard': 'phone_fraud_guard',
+    'verify_geo_block': 'phone_geo_blocked',
+    'max_verify_attempts': 'phone_attempts_exhausted',
+    'max_check_attempts': 'phone_attempts_exhausted',
+    'invalid_state': 'session_expired',
+    'invalid_auth_step': 'session_expired',
+    'preauth_cookie_invalid': 'session_expired',
+    'session_expired': 'session_expired',
+}
+VERIFY_CODES = {
+    'wrong_phone_otp_code': 'phone_code_invalid',
+    'incorrect_code': 'phone_code_invalid',
+    'expired_code': 'phone_code_expired',
+    'otp_expired': 'phone_code_expired',
+}
+for reason in (*PHONE_CODES.values(), *VERIFY_CODES.values(),
+               'phone_send_failed', 'phone_verify_failed', 'phone_forbidden'):
+    REASONS[reason] = ('phone', reason)
+REASONS['rate_limited'] = ('limited', 'rate_limited')
+
+
+def phone_failure(status, body, *, verifying=False):
+    """Return a public reason and the existing manual send policy."""
     body = body if isinstance(body, dict) else {}
     error, detail = body.get("error"), body.get("detail")
     fields = [item for item in (error, detail, body) if isinstance(item, dict)]
@@ -108,6 +142,16 @@ def sms_send_failure(status, body, secrets):
     if not message:
         message = next((s for s in (detail, error) if isinstance(s, str) and s != code), "")
     code = code or first("type")
+    if status == 429 or code in {'rate_limit_exceeded', 'too_many_requests', 'phone_verification_rate_limited'}:
+        return 'rate_limited', False
+    reason = PHONE_CODES.get(code)
+    if verifying:
+        reason = VERIFY_CODES.get(code, reason)
+    if reason is None:
+        reason = 'phone_forbidden' if status == 403 else 'phone_verify_failed' if verifying else 'phone_send_failed'
+    if verifying or reason in {'session_expired', 'phone_attempts_exhausted', 'phone_fraud_guard',
+                              'phone_geo_blocked', 'phone_suspended'}:
+        return reason, False
     # Do not scan or copy arbitrary response-sized strings into the UI.
     if len(message) > 4096:
         message = ""
@@ -120,21 +164,7 @@ def sms_send_failure(status, body, secrets):
         status in {400, 409, 422} or (status == 200 and bool(error))
         or (500 <= status < 600 and code == 'phone_verification_send_failed')
     )
-    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", code) or re.search(r"\d{6}|^sk-|^eyJ", code):
-        code = ""
-    for secret in secrets:
-        if secret:
-            message = message.replace(secret, "***")
-            if secret in code:
-                code = ""
-    message = " ".join(message.split())
-    message = re.sub(r"https?://\S+|(?<!\S)\S+@\S+|\bsk-[\w-]+", "***", message, flags=re.I)
-    if re.search(r"[<>{}\x00-\x1f\u202a-\u202e\u2066-\u2069]|://|@|bearer|cookie|authorization|password|token|secret"
-                 r"|(?:state|code|session|verifier)\s*[:=]|[a-zA-Z0-9_-]{32,}", message, re.I):
-        message = ""
-    message = re.sub(r"\+?(?:\d[ ().-]*){5,}\d", "***", message)
-    summary = " · ".join(part for part in (f"HTTP {status}", code, message[:300]) if part)
-    return summary, retry
+    return reason, retry
 
 
 def transport_reason(exc):
@@ -201,8 +231,4 @@ def describe_failure(result=None, *, attempt=None, exception=None):
         status = int(reason.rsplit('_', 1)[1])
         if status == 429:
             code, detail = 'limited', 'rate_limited'
-    diagnostic = {'stage': stage, 'reason': detail, 'httpStatus': status}
-    # 未识别的上游错误码只透传严格枚举形态的短 token，便于定位，不透传正文
-    if detail in {'upstream_unknown', 'http_rejected', 'mfa_verification_failed', 'mfa_issue_failed', 'email_verification_failed'} and re.fullmatch(r'[a-z][a-z0-9_.-]{2,47}', reason):
-        diagnostic['upstreamCode'] = reason
-    return {'code': code, 'diagnostic': diagnostic}
+    return {'code': code, 'diagnostic': {'stage': stage, 'reason': detail, 'httpStatus': status}}

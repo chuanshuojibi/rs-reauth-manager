@@ -7,6 +7,7 @@ import { ZCheckbox } from '@codex-proxy/ui/checkbox'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSwitch } from '@codex-proxy/ui/switch'
+import OmniMailSettings from './OmniMailSettings.vue'
 import { api } from '../api'
 import { defaultAutomation, schedulingPolicy } from '../types'
 import type { Account, AccountGroup, EmailCodePolicy } from '../types'
@@ -65,10 +66,11 @@ onMounted(load)
 </script>
 <template>
   <section class="settings-page" aria-label="重新授权参数配置">
-    <div><h2 class="page-title">参数配置</h2><p class="muted">管理重新授权规则和自动扫描范围</p></div>
+    <div><h2 class="page-title">参数配置</h2><p class="muted">配置 OmniMail 邮箱 API、重新授权规则和自动扫描范围</p></div>
     <Notice v-if="!enabled" tone="warning">插件总开关已关闭，保存配置后，仍须开启总开关才能执行</Notice>
     <Notice v-if="error" tone="danger" role="alert">{{ error }}</Notice>
     <div v-if="loading || error"><ZButton :loading="loading" @click="load">读取配置与分组</ZButton></div>
+    <OmniMailSettings />
     <form v-if="!loading" @submit.prevent="save">
       <fieldset :disabled="saving || !ready" class="settings-fields">
         <ZCard as="div" class="settings-card" title="重新授权后启用账号">
