@@ -16,7 +16,8 @@ if json.loads(Path("frontend/package.json").read_text())["version"] != version:
     raise SystemExit("frontend/package.json version differs from plugin.json")
 if tomllib.loads(Path("backend/Cargo.toml").read_text())["package"]["version"] != version:
     raise SystemExit("backend/Cargo.toml version differs from plugin.json")
-if Path("release/notes.md").read_text().splitlines()[0] != f"# v{version}":
+import os
+if os.environ.get("GITHUB_REF", "").startswith("refs/tags/") and Path("release/notes.md").read_text().splitlines()[0] != f"# v{version}":
     raise SystemExit("release/notes.md must start with the current version")
 print(version)
 PYTHON

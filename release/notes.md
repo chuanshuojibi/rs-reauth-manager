@@ -1,3 +1,9 @@
+# v0.14.52
+
+合并上游 `Victor-Tau/rs-reauth-manager` 至 `v0.14.51`（含 CPR `v3.70.0-rc.2`、OmniMail 目录与校验迁移至 Rust、改邮箱流程及 Rust 安装包校验），保留本分支降智闭环（50 小时冷却）、`api/ops-summary`（含 CPU/RSS 采样）、`api/ops-focus`、45s 退登超时与安全代理错误码以及隐藏标签页轮询暂停。
+
+适用 CPR `>=3.70.0-rc.0, <3.71.0`，Linux x86_64，glibc 2.28+。
+
 # v0.14.51
 
 适用于 CPR 3.70.0-rc.2 至 3.70.0，Linux x86_64，glibc 2.28+。CPR 3.69 用户请继续使用 [v0.14.50](https://github.com/Victor-Tau/rs-reauth-manager/releases/tag/v0.14.50)。
