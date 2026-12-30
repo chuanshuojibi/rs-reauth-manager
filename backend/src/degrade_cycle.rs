@@ -409,6 +409,10 @@ pub fn is_degrade_logout_job(job: &Job) -> bool {
     job.request_id.starts_with("degrade-logout-")
 }
 
+pub fn is_degrade_job(job: &Job) -> bool {
+    is_degrade_reauth_job(job) || is_degrade_logout_job(job)
+}
+
 pub async fn list_response(host: &HostClient) -> Result<Value, PluginFault> {
     let (config, _) = load_config(host).await?;
     let (index, _) = load_index(host).await?;
@@ -671,7 +675,7 @@ async fn start_logout_round(
         ),
     );
     save_account(host, cycle, version).await?;
-    enqueue_job(host, &logout_req, &cycle.account_id, "logout").await
+    enqueue_job(host, &logout_req, &cycle.account_id, "logout", true).await
 }
 
 async fn enqueue_job(
@@ -679,6 +683,7 @@ async fn enqueue_job(
     request_id: &str,
     account_id: &str,
     kind: &str,
+    automatic: bool,
 ) -> Result<(), PluginFault> {
     let (mut queue, version) = crate::host::load(host).await?;
     if queue.jobs.iter().any(|j| j.request_id == request_id) {
@@ -691,7 +696,7 @@ async fn enqueue_job(
     {
         return Err(fault("账号当前已有进行中的队列任务，稍后重试"));
     }
-    let mut job = Job::queued(request_id.into(), account_id.into(), true);
+    let mut job = Job::queued(request_id.into(), account_id.into(), automatic);
     job.kind = kind.into();
     queue.jobs.push(job);
     crate::trim_jobs(&mut queue);
@@ -803,7 +808,7 @@ pub async fn handle_action(host: &HostClient, payload: &[u8]) -> Result<Value, P
                 "管理员手动跳过剩余冷却，立即入队重登复检",
             );
             save_account(host, &cycle, version).await?;
-            enqueue_job(host, &reauth_req, &cycle.account_id, "reauth").await?;
+            enqueue_job(host, &reauth_req, &cycle.account_id, "reauth", false).await?;
         }
         DegradeManualAction::RetryLogout => {
             if !matches!(
@@ -818,7 +823,7 @@ pub async fn handle_action(host: &HostClient, payload: &[u8]) -> Result<Value, P
             cycle.last_error = None;
             cycle.push_event("manual_retry_logout", "管理员手动重试退出全部登录");
             save_account(host, &cycle, version).await?;
-            enqueue_job(host, &logout_req, &cycle.account_id, "logout").await?;
+            enqueue_job(host, &logout_req, &cycle.account_id, "logout", false).await?;
         }
         DegradeManualAction::Cancel => {
             cycle.suppressed_source_job_id = cycle.source_cpr_job_id.clone();
@@ -942,7 +947,7 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
                     }
                     Some(_) => {}
                     None => {
-                        let _ = enqueue_job(host, &request_id, &cycle.account_id, kind).await;
+                        let _ = enqueue_job(host, &request_id, &cycle.account_id, kind, true).await;
                     }
                 }
             }
@@ -982,7 +987,7 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
                     "冷却到期，入队自动重登（完成后保持停用等待复检）",
                 );
                 save_account(host, &cycle, version).await?;
-                let _ = enqueue_job(host, &reauth_req, &cycle.account_id, "reauth").await;
+                let _ = enqueue_job(host, &reauth_req, &cycle.account_id, "reauth", true).await;
             }
             CycleState::Rechecking => {
                 // 超时判断须覆盖「复检任务始终提交不出去」的情况，否则无限重试
@@ -1259,5 +1264,21 @@ mod tests {
         // 闭环活跃态不重复纳入
         cycle.state = CycleState::Cooling;
         assert!(!should_import_existing(Some(&cycle), "j9", false, false));
+    }
+
+    #[test]
+    fn degrade_job_predicates_match_both_logout_and_reauth() {
+        let mut reauth = Job::queued("degrade-reauth-1:acct-1".into(), "acct-1".into(), true);
+        reauth.kind = "reauth".into();
+        let mut logout = Job::queued("degrade-logout-1:acct-1".into(), "acct-1".into(), true);
+        logout.kind = "logout".into();
+        let auto = Job::queued("auto-1:acct-1".into(), "acct-1".into(), true);
+        assert!(is_degrade_reauth_job(&reauth));
+        assert!(!is_degrade_logout_job(&reauth));
+        assert!(is_degrade_job(&reauth));
+        assert!(is_degrade_logout_job(&logout));
+        assert!(!is_degrade_reauth_job(&logout));
+        assert!(is_degrade_job(&logout));
+        assert!(!is_degrade_job(&auto));
     }
 }

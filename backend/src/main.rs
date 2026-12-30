@@ -888,15 +888,26 @@ impl Manager {
                 {
                     return Err(fault("原账号用户身份不完整，无法验证所选工作区"));
                 }
-                if job.automatic && (!queue.automation.enabled || !queue.automation.matches(&a)) { return Err(fault("账号已不符合自动授权条件，已跳过")) }
-                if job.automatic && queue.auto_attempts.get(&job.account_id).is_some_and(automation::Attempt::revision_retry)
+                if job.automatic
+                    && !degrade_cycle::is_degrade_job(job)
+                    && (!queue.automation.enabled || !queue.automation.matches(&a))
+                {
+                    return Err(fault("账号已不符合自动授权条件，已跳过"));
+                }
+                if job.automatic
+                    && !degrade_cycle::is_degrade_job(job)
+                    && queue.auto_attempts.get(&job.account_id).is_some_and(automation::Attempt::revision_retry)
                     && a["status"] != "error"
                 {
                     return Err(fault("账号已不再异常，跳过凭据版本冲突重试"));
                 }
                 let proxy=proxies::account_route(&a)?;
-                let guard = if job.automatic && job.kind == "reauth" && a["status"] == "error"
-                    && a["_credentialState"] == "ready" && a["userId"].as_str().is_some_and(|s| !s.is_empty())
+                let guard = if job.automatic
+                    && !degrade_cycle::is_degrade_job(job)
+                    && job.kind == "reauth"
+                    && a["status"] == "error"
+                    && a["_credentialState"] == "ready"
+                    && a["userId"].as_str().is_some_and(|s| !s.is_empty())
                 {
                     recovery::refresh_guard(host, &job.account_id, &a).await
                 } else { None };
@@ -911,6 +922,7 @@ impl Manager {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => {
                     let (mut latest, version) = host::load(host).await?;
+                    let mut finished = None;
                     if let Some(job) = latest.jobs.iter_mut().find(|j| j.request_id == request_id) {
                         let status = if job.kind == "logout" {
                             "review"
@@ -918,8 +930,12 @@ impl Manager {
                             "failed"
                         };
                         job.finish(status, &error.message);
+                        finished = Some(job.clone());
                     }
                     host::save(host, &latest, version).await?;
+                    if let Some(job) = finished.as_ref() {
+                        let _ = degrade_cycle::on_job_finished(host, job).await;
+                    }
                     let loaded = host::load(host).await?;
                     return Box::pin(self.start_queued(host, loaded.0, loaded.1)).await;
                 }
@@ -1078,7 +1094,7 @@ async fn handle(
             queue.automation = config;
             queue.last_scan_at = 0;
             for job in &mut queue.jobs {
-                if job.automatic && job.status == "queued" {
+                if job.automatic && !degrade_cycle::is_degrade_job(job) && job.status == "queued" {
                     job.finish("cancelled", "自动授权配置已更新，排队任务已取消");
                 }
             }

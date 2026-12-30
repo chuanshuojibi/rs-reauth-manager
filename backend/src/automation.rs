@@ -89,7 +89,7 @@ pub fn write_error(job: &mut Job, error: crate::recovery::WriteError, original_w
         WriteError::Review(error) => job.finish("review", &error.message),
         WriteError::RevisionAdvanced { from, to } => {
             let reason = format!("凭据版本从 {from} 变为 {to}，未提交新凭据");
-            if job.automatic && original_workspace {
+            if job.automatic && !crate::degrade_cycle::is_degrade_job(job) && original_workspace {
                 job.finish("failed", &reason);
                 job.step = "revision_conflict".into();
             } else {
@@ -101,7 +101,7 @@ pub fn write_error(job: &mut Job, error: crate::recovery::WriteError, original_w
 
 pub fn record_failure(queue: &mut Queue, position: usize, transient: bool) {
     let job = &mut queue.jobs[position];
-    if !job.automatic || job.status != "failed" {
+    if !job.automatic || crate::degrade_cycle::is_degrade_job(job) || job.status != "failed" {
         return;
     }
     let previous = queue.auto_attempts.get(&job.account_id);
@@ -407,5 +407,28 @@ mod tests {
         assert!(c.validate().is_ok());
         c.interval_minutes = 0;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn degrade_cycle_jobs_bypass_normal_automation_failure_tracking() {
+        let mut queue = Queue::default();
+        queue.automation.retry_count = 1;
+        let mut job = Job::queued("degrade-reauth-req:acct-1".into(), "acct-1".into(), true);
+        job.kind = "reauth".into();
+        job.finish("failed", "transient failure");
+        queue.jobs.push(job);
+        record_failure(&mut queue, 0, true);
+        assert!(queue.auto_attempts.is_empty());
+
+        let mut conflict = Job::queued("degrade-reauth-req2:acct-1".into(), "acct-1".into(), true);
+        conflict.kind = "reauth".into();
+        conflict.status = "running".into();
+        write_error(
+            &mut conflict,
+            crate::recovery::WriteError::RevisionAdvanced { from: 1, to: 2 },
+            true,
+        );
+        assert_eq!(conflict.status, "review");
+        assert_ne!(conflict.step, "revision_conflict");
     }
 }

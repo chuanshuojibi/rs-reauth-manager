@@ -233,6 +233,13 @@ async function callback(meta, payload) {
         accounts.push(a); revisions.set(id, 1); accountProxies.set(id, flow.outboundProxyId); dataReply = { accountId: id }; status = 201
       }
     }
+    else if (url.pathname === '/api/admin/plugins/personal.modeltrace-health/management/api/jobs') {
+      assert.equal(meta.params.method, 'GET'); dataReply = { jobs: [] }
+    }
+    else if (url.pathname === '/api/admin/plugins/personal.modeltrace-health/management/api/submit') {
+      assert.equal(meta.params.method, 'POST'); assert.equal(data.allowDisabled, true)
+      dataReply = { submitted: [`recheck-${data.accountIds[0]}`] }
+    }
     else if (url.pathname === '/api/admin/accounts/oauth/complete') {
       assert.equal(meta.params.method, 'POST'); assert.deepEqual(Object.keys(data).sort(), ['callbackUrl', 'flowId', 'provider']); completes.push(structuredClone(data)); const a = accounts.find(a => `flow_${a.id}` === data.flowId)
       assert.ok(a); a.status = 'normal'; a.accessTokenExpiresAt = '2026-10-24T00:00:00Z'; dataReply = { accountId: a.id }; status = 201
@@ -1437,6 +1444,32 @@ try {
   assert.equal(midflight.enabled, false)
   check('Workspace-only scheduling is independent and disabling fallback during a job prevents enabling')
 
+  await request('config', { enabled: true, automation: { ...autoConfig, enabled: false, enabledOnly: true, statuses: ['error'] } })
+  assert.equal((await request('degrade-config', { enabled: true, cooldownHours: 50, degradedGroupId: '', normalGroupId: '', jzjcPluginId: 'personal.modeltrace-health', maxRecheckRetries: 1, maxRounds: 0 })).status, 200)
+  const degradeManual = paused('degrade_reauth_manual'); degradeManual.status = 'normal'
+  const degradeAuto = paused('degrade_reauth_auto'); degradeAuto.status = 'normal'
+  records.set(`degrade-account/${degradeManual.id}`, { schema_version: 1, version: 1, value: { accountId: degradeManual.id, state: 'review', cycleId: randomUUID(), round: 1, totalDegraded: 1, totalRecovered: 0, lastError: '账号已不符合自动授权条件，已跳过', timeline: [] } })
+  records.set(`degrade-account/${degradeAuto.id}`, { schema_version: 1, version: 1, value: { accountId: degradeAuto.id, state: 'cooling', cycleId: randomUUID(), round: 1, totalDegraded: 1, totalRecovered: 0, cooldownUntil: Date.now() - 1000, timeline: [] } })
+  records.set('degrade-index', { schema_version: 1, version: 1, value: { accountIds: [degradeManual.id, degradeAuto.id], lastGroupScanAt: Date.now() } })
+  const degradeManualRes = await request('degrade-action', { accountId: degradeManual.id, action: 'trigger_now', requestId: randomUUID() })
+  assert.equal(degradeManualRes.status, 200, JSON.stringify(degradeManualRes))
+  const degradeManualJob = job(degradeManual.id)
+  assert.equal(degradeManualJob.automatic, false)
+  const degradeManualDone = await finish(degradeManual.id)
+  assert.equal(degradeManualDone.status, 'success', degradeManualDone.message)
+  assert.equal(degradeManual.enabled, false)
+  assert.equal(records.get(`degrade-account/${degradeManual.id}`).value.state, 'rechecking')
+  // 模拟冷却到期入队（含存量已排队的 automatic=true 闭环任务）且途中修改普通自动授权配置
+  const legacyReq = `degrade-reauth-${randomUUID()}:${degradeAuto.id}`
+  records.get(`degrade-account/${degradeAuto.id}`).value.state = 'reauthing'
+  records.get(`degrade-account/${degradeAuto.id}`).value.reauthRequestId = legacyReq
+  queueState().jobs.push({ requestId: legacyReq, accountId: degradeAuto.id, status: 'queued', step: 'queued', message: '', startedAt: null, finishedAt: null, kind: 'reauth', automatic: true, logs: [] })
+  await request('config', { enabled: true, automation: { ...autoConfig, enabled: false, enabledOnly: true, statuses: ['error'] } })
+  const degradeAutoDone = await finish(degradeAuto.id)
+  assert.equal(degradeAutoDone.status, 'success', degradeAutoDone.message)
+  assert.equal(degradeAuto.enabled, false)
+  assert.equal(records.get(`degrade-account/${degradeAuto.id}`).value.state, 'rechecking')
+  check('Degrade cycle manual and automatic reauth bypass normal automation filters, survive automation config saves, and stay disabled for recheck')
 
   await stop(); assert.equal(errors, ''); console.log(`Verified ${passed} protocol scenarios`)
 } catch (error) { child?.kill(); console.error(error); process.exitCode = 1 }
