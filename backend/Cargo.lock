@@ -221,7 +221,7 @@ dependencies = [
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=85a9ab52329f33c520a45e10196f9f27a1710cee#85a9ab52329f33c520a45e10196f9f27a1710cee"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=7b3103f7984bd0e7aae051355b483eeca9fc0248#7b3103f7984bd0e7aae051355b483eeca9fc0248"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "reauth-manager"
-version = "0.14.55"
+version = "0.14.56"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
