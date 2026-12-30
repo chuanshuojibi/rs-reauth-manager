@@ -38,16 +38,22 @@ def api(path):
 
 
 def parse_ver(text):
-    return tuple(int(p) for p in text.strip().lstrip("v").split("-")[0].split("."))
+    base, _, pre = text.strip().lstrip("v").split("+")[0].partition("-")
+    # Numeric prerelease identifiers precede text. Stable sorts last.
+    identifiers = tuple((0, int(x)) if x.isdigit() else (1, x) for x in pre.split("."))
+    return (*map(int, base.split(".")), not pre, identifiers)
 
 
 def satisfies(version, range_expr):
+    # Rust semver admits prereleases only for an explicitly named core.
+    eligible = version[3]
     for part in range_expr.split(","):
         part = part.strip()
         if not part:
             continue
         m = re.match(r"(>=|<=|>|<|=)?\s*(.+)", part)
         op, target = m.group(1) or "=", parse_ver(m.group(2))
+        eligible |= not target[3] and version[:3] == target[:3]
         if op == ">=" and not version >= target:
             return False
         if op == "<=" and not version <= target:
@@ -58,7 +64,7 @@ def satisfies(version, range_expr):
             return False
         if op == "=" and not version == target:
             return False
-    return True
+    return eligible
 
 
 def resolve_tag_commit(tag):
@@ -104,7 +110,14 @@ def main():
 
     sha = resolve_tag_commit(tag)
     major, minor = upstream[0], upstream[1]
-    new_range = f">={major}.{minor}.0-rc.0, <{major}.{minor + 1}.0"
+    if satisfies(upstream, current_range):
+        new_range = current_range
+    else:
+        floor = ".".join(map(str, upstream[:3]))
+        suffix = "" if upstream[3] else "-rc.0"
+        new_range = f">={floor}{suffix}, <{major}.{minor + 1}.0"
+    if not satisfies(upstream, new_range):
+        raise ValueError(f"{new_range} excludes {upstream_version}")
     parts = [int(p) for p in current_version.split(".")]
     parts[-1] += 1
     new_version = ".".join(str(p) for p in parts)

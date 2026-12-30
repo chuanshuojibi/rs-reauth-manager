@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
-import { createScheduler } from './rpc-scheduler.mjs'
+import { createScheduler, encodeFrame } from './rpc-scheduler.mjs'
 
 const root = resolve(process.argv[2])
 const manifest = JSON.parse(await readFile(join(root, 'plugin.json'), 'utf8'))
@@ -20,15 +20,8 @@ function fail(error) {
   ready.reject(error)
   for (const waiter of pending.values()) waiter.reject(error)
 }
-function send(metadata, data, payload = Buffer.alloc(0), request) {
-  const context = request ? Buffer.from(JSON.stringify(request)) : Buffer.alloc(0)
-  const business = data === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(data))
-  if (context.length) metadata.request_context_bytes = context.length
-  if (business.length) metadata.data_bytes = business.length
-  const control = Buffer.from(JSON.stringify(metadata)), header = Buffer.alloc(12)
-  header.writeUInt32BE(control.length)
-  header.writeBigUInt64BE(BigInt(context.length + business.length + payload.length), 4)
-  child.stdin.write(Buffer.concat([header, control, context, business, payload]))
+function send(frame, payload) {
+  child.stdin.write(encodeFrame(frame, payload))
 }
 child.stdout.on('data', chunk => {
   try {
@@ -39,7 +32,7 @@ child.stdout.on('data', chunk => {
       const length = 12 + controlLength + bodyLength
       if (buffered.length < length) break
       const metadata = JSON.parse(buffered.subarray(12, 12 + controlLength))
-      const start = 12 + controlLength + (metadata.request_context_bytes ?? 0)
+      const start = 12 + controlLength + (metadata.context_bytes ?? 0)
       const end = start + (metadata.data_bytes ?? 0)
       assert.ok(end <= length)
       const data = end > start ? JSON.parse(buffered.subarray(start, end)) : undefined
@@ -47,7 +40,7 @@ child.stdout.on('data', chunk => {
       buffered = buffered.subarray(length)
       if (scheduler.handle(metadata)) continue
       if (metadata.type === 'ready') {
-        assert.equal(metadata.protocol_version, 7)
+        assert.equal(metadata.protocol_version, 9)
         assert.deepEqual(metadata.call_budgets, {})
         ready.resolve()
       } else if (metadata.type === 'callback') {
@@ -56,7 +49,7 @@ child.stdout.on('data', chunk => {
         assert.ok(['queue', 'email-changes', 'email-settings'].includes(data.key))
         if (metadata.method === 'host.state.get') {
           assert.deepEqual(Object.keys(data).sort(), ['key', 'namespace'])
-          send({ type: 'result', id: metadata.id }, { record: stateRecords.get(data.key) || null })
+          send({ type: 'result', id: metadata.id, result: { record: stateRecords.get(data.key) || null } })
         } else {
           assert.equal(metadata.method, 'host.state.put')
           assert.equal(manifest.state[0].schema.type, 'object')
@@ -65,13 +58,13 @@ child.stdout.on('data', chunk => {
           assert.equal(data.expected_version, old?.version ?? null)
           const version = (old?.version || 0) + 1
           stateRecords.set(data.key, { value: data.value, version, schema_version: 1 })
-          send({ type: 'result', id: metadata.id }, { version })
+          send({ type: 'result', id: metadata.id, result: { version } })
         }
       } else {
         const waiter = pending.get(metadata.id)
         assert.ok(waiter, `Unexpected frame: ${metadata.type}`)
         pending.delete(metadata.id)
-        if (metadata.type === 'error') waiter.reject(new Error(JSON.stringify(metadata.error)))
+        if (metadata.type === 'error') waiter.reject(new Error(JSON.stringify(data)))
         else waiter.resolve({ result: data, payload })
       }
     }
@@ -85,18 +78,19 @@ function call(method, params, payload = Buffer.alloc(0), stage = 'registration')
   const id = sequence += 2, waiter = Promise.withResolvers()
   pending.set(id, waiter)
   const request = stage === 'management' ? { method: params.method, uri: `/plugin/${params.path}`, http_version: 'HTTP/1.1', headers: [], peer_addr: null, client_ip: null } : undefined
-  send({ type: 'call', id, method, context: { call_id: id, instance_id: 'release_smoke', generation: 1, incarnation: 'release_smoke', stage, timeout_ms: stage === 'registration' ? 5000 : 120000, resource_stream: false, resource_scope_id: `scope_${id}` } }, params, payload, request)
+  send({ type: 'call', id, method, params, context: { request, call_id: id, instance_id: 'release_smoke', generation: 1, incarnation: 'release_smoke', stage, timeout_ms: stage === 'registration' ? 5000 : 120000, resource_stream: false, resource_scope_id: `scope_${id}` } }, payload)
   return waiter.promise
 }
 try {
   assert.deepEqual(await runtimeDirectories(), [])
-  send({ type: 'hello', handshake: { protocol_version: 7, artifact_sha256: process.argv[3], plugin_id: `${manifest.publisher}.${manifest.name}`, instance_id: 'release_smoke', generation: 1, incarnation: 'release_smoke', contributes: manifest.contributes } }, {})
+  send({ type: 'hello', handshake: { protocol_version: 9, artifact_sha256: process.argv[3], plugin_id: `${manifest.publisher}.${manifest.name}`, instance_id: 'release_smoke', generation: 1, incarnation: 'release_smoke', configuration: {}, contributes: manifest.contributes } })
   await ready.promise
   const registration = JSON.parse((await call('management.register', {})).payload)
   assert.equal(registration.resources.length, 3)
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/email-begin'))
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/email-code'))
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/import-phone'))
+  assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/import-email-code'))
   assert.ok(!registration.resources.some(resource => resource.path.includes('runtime')))
   const configCall = (method, path, body) => call('management.handle', { method, path, query: '', content_type: body ? 'application/json' : null, headers: [] }, body ? Buffer.from(JSON.stringify(body)) : Buffer.alloc(0), 'management')
   assert.equal(JSON.parse((await configCall('GET', 'api/jobs')).payload).emailCodePolicy, 'wait')
@@ -168,7 +162,7 @@ try {
   const [code] = await exited
   assert.equal(code, 0, stderr)
   assert.deepEqual(await runtimeDirectories(), [])
-  console.log(JSON.stringify({ version: manifest.version, protocolVersion: 7, runtimeReady: true, privateRuntimeMode: '0700', runtimeReused: true, shutdownCleanedRuntime: true, hostCallbacks: callbacks, scheduling: scheduler.verify() }, null, 2))
+  console.log(JSON.stringify({ version: manifest.version, protocolVersion: 9, runtimeReady: true, privateRuntimeMode: '0700', runtimeReused: true, shutdownCleanedRuntime: true, hostCallbacks: callbacks, scheduling: scheduler.verify() }, null, 2))
 } finally {
   clearTimeout(timeout)
   if (child.exitCode === null) child.kill()

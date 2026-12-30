@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { createScheduler } from './rpc-scheduler.mjs'
+import { createScheduler, encodeFrame } from './rpc-scheduler.mjs'
 
 const binary = process.argv[2] || fileURLToPath(new URL(`../backend/target/debug/reauth-manager${process.platform === 'win32' ? '.exe' : ''}`, import.meta.url))
 const python = process.env.RS_REAUTH_TEST_PYTHON || process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
@@ -48,21 +48,7 @@ function credential(a) {
 let child, buffer, pending, ready, scheduler, sequence = 99, errors = '', failComplete = false
 function send(input, payload = Buffer.alloc(0)) {
   if (!Buffer.isBuffer(payload)) payload = Buffer.from(JSON.stringify(payload))
-  const meta = structuredClone(input)
-  let data, request = Buffer.alloc(0)
-  if (meta.type === 'hello') { data = meta.handshake.configuration; delete meta.handshake.configuration }
-  else if (meta.type === 'call' || meta.type === 'callback') { data = meta.params; delete meta.params }
-  else if (meta.type === 'result') { data = meta.result; delete meta.result }
-  if (meta.type === 'call' && meta.context.request) {
-    request = Buffer.from(JSON.stringify(meta.context.request))
-    delete meta.context.request
-    meta.request_context_bytes = request.length
-  }
-  const encoded = data === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(data))
-  if (encoded.length) meta.data_bytes = encoded.length
-  const json = Buffer.from(JSON.stringify(meta)), head = Buffer.alloc(12)
-  head.writeUInt32BE(json.length); head.writeBigUInt64BE(BigInt(request.length + encoded.length + payload.length), 4)
-  child.stdin.write(Buffer.concat([head, json, request, encoded, payload]))
+  child.stdin.write(encodeFrame(input, payload))
 }
 const proxyCalls = []
 const result = (id, value = {}, payload) => send({ type: 'result', id, result: value }, payload)
@@ -71,7 +57,7 @@ async function callback(meta, payload) {
     const { proxy_id, request } = meta.params
     assert.ok(proxies.some(p => p.id === proxy_id && p.enabled))
     proxyCalls.push(proxy_id)
-    const headers = Object.fromEntries(request.headers.map(([k,v]) => [k, Buffer.from(v).toString()]))
+    const headers = Object.fromEntries(request.headers.map(([k,v]) => [k, Buffer.from(v, 'base64').toString()]))
     for (const name of ['connection', 'host', 'content-length', 'proxy-authorization']) assert.ok(!(name in headers))
     if (proxy_id === 'broken') return result(meta.id, { invalid: 'fixture-password' })
     const first = request.method === 'POST'
@@ -86,7 +72,7 @@ async function callback(meta, payload) {
     const replyHeaders = first ? [['location', '/next'], ['set-cookie', 'one=fixture-cookie; Path=/'], ['set-cookie', 'two=2; Path=/']] : [['content-type', 'application/json']]
     const stream = randomUUID()
     handles.set(stream, first ? [] : [Buffer.from('{"ok":'), Buffer.from('true}')])
-    return result(meta.id, { status: first ? 302 : 200, http_version: 'HTTP/1.1', stream, trailers: [], headers: replyHeaders.map(([k,v]) => [k, [...Buffer.from(v)]]) })
+    return result(meta.id, { status: first ? 302 : 200, http_version: 'HTTP/1.1', stream, trailers: [], headers: replyHeaders.map(([k,v]) => [k, Buffer.from(v).toString('base64')]) })
   }
   if (meta.method === 'host.http.stream_read') {
     const chunk = handles.get(meta.params.stream).shift()
@@ -257,8 +243,15 @@ async function callback(meta, payload) {
     const handle = randomUUID(); handles.set(handle, Buffer.from(JSON.stringify({ code, message: code === 200 ? 'ok' : 'secret-code fixture-password', data: dataReply })))
     return result(meta.id, { status, version: 'HTTP/1.1', headers: [], body: { kind: 'handle', handle }, response: null, session: false })
   }
-  if (meta.method === 'host.http.body_read') { const value = handles.get(meta.params.handle); if (value) { handles.delete(meta.params.handle); return result(meta.id, { eof: false, trailers: null }, value) } return result(meta.id, { eof: true, trailers: null }) }
-  if (meta.method === 'host.http.body_close') return result(meta.id)
+  if (meta.method === 'host.http.body_read') {
+    const { handle, maximum_bytes } = meta.params
+    const value = handles.get(handle)
+    if (!value) return result(meta.id, { eof: true, trailers: null })
+    if (value.length > maximum_bytes) handles.set(handle, value.subarray(maximum_bytes))
+    else handles.delete(handle)
+    return result(meta.id, { eof: false, trailers: null }, value.subarray(0, maximum_bytes))
+  }
+  if (meta.method === 'host.http.body_close') { handles.delete(meta.params.handle); return result(meta.id) }
   throw new Error(`Unexpected callback ${meta.method}`)
 }
 function parse() {
@@ -266,17 +259,17 @@ function parse() {
     const m = buffer.readUInt32BE(), p = Number(buffer.readBigUInt64BE(4)), total = 12 + m + p
     if (buffer.length < total) break
     const meta = JSON.parse(buffer.subarray(12, 12 + m).toString())
-    const contextBytes = meta.request_context_bytes ?? 0, dataBytes = meta.data_bytes ?? 0
+    const contextBytes = meta.context_bytes ?? 0, dataBytes = meta.data_bytes ?? 0
     assert.ok(contextBytes + dataBytes <= p)
-    assert.ok(!('params' in meta) && !('result' in meta), 'RPC v7 business JSON must be outside control metadata')
+    assert.ok(!('params' in meta) && !('result' in meta), 'RPC v9 business JSON must be outside control metadata')
     const dataStart = 12 + m + contextBytes
-    if (meta.type === 'callback' || meta.type === 'result') {
-      assert.ok(dataBytes > 0, 'RPC v7 callbacks/results require a business JSON segment')
-      meta[meta.type === 'result' ? 'result' : 'params'] = JSON.parse(buffer.subarray(dataStart, dataStart + dataBytes).toString())
+    if (['callback', 'result', 'error'].includes(meta.type)) {
+      assert.ok(dataBytes > 0, 'RPC v9 callbacks/results/errors require a business JSON segment')
+      meta[meta.type === 'callback' ? 'params' : meta.type] = JSON.parse(buffer.subarray(dataStart, dataStart + dataBytes).toString())
     }
     const payload = buffer.subarray(dataStart + dataBytes, total); buffer = buffer.subarray(total)
     if (scheduler.handle(meta)) continue
-    if (meta.type === 'ready') { assert.equal(meta.protocol_version, 7); assert.deepEqual(meta.call_budgets, {}); ready.resolve() }
+    if (meta.type === 'ready') { assert.equal(meta.protocol_version, 9); assert.deepEqual(meta.call_budgets, {}); ready.resolve() }
     else if (meta.type === 'callback') callback(meta, payload).catch(e => { ready.reject(e); for (const w of pending.values()) w.reject(e) })
     else { const w = pending.get(meta.id); if (w) { pending.delete(meta.id); if (meta.type === 'result') w.resolve({ result: meta.result, payload }); else w.reject(new Error(JSON.stringify(meta.error))) } }
   }
@@ -288,7 +281,7 @@ async function start() {
   child.stdout.on('data', data => { buffer = Buffer.concat([buffer, data]); parse() }); child.stderr.on('data', data => errors += data)
   child.on('error', e => ready.reject(e))
   child.on('exit', code => { if (code) { const e = new Error(`Plugin exit ${code}: ${errors}`); ready.reject(e); for (const w of pending.values()) w.reject(e) } })
-  send({ type: 'hello', handshake: { protocol_version: 7, artifact_sha256: 'a'.repeat(64), plugin_id: 'personal.reauth-manager', instance_id: 'test_instance', generation: 1, incarnation: 'fixture', configuration: {}, contributes: { management: { id: 'personal.reauth-manager.management', version: 2, stages: ['management'] }, maintenance: { id: 'personal.reauth-manager.maintenance', version: 1, stages: ['maintenance'] } } } })
+  send({ type: 'hello', handshake: { protocol_version: 9, artifact_sha256: 'a'.repeat(64), plugin_id: 'personal.reauth-manager', instance_id: 'test_instance', generation: 1, incarnation: 'fixture', configuration: {}, contributes: { management: { id: 'personal.reauth-manager.management', version: 2, stages: ['management'] }, maintenance: { id: 'personal.reauth-manager.maintenance', version: 1, stages: ['maintenance'] } } } })
   await ready.promise
 }
 async function stop() { const exited = new Promise(resolve => child.once('exit', resolve)); send({ type: 'shutdown' }); child.stdin.end(); await exited; scheduler.verify(false) }
@@ -308,13 +301,13 @@ let passed = 0
 const check = name => { passed++; console.log(`PASS ${name}`) }
 try {
   await start()
-  check('RPC v7 handshake uses SDK default stage budgets')
+  check('RPC v9 handshake uses SDK default stage budgets')
   const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 34); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/omnimail-check')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-phone')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
   const largeContext = { method: 'GET', uri: '/plugin/api/jobs', http_version: 'HTTP/1.1', headers: [{ name: 'x-fixture', value: Buffer.alloc(70000, 'x').toString('base64') }], peer_addr: null, client_ip: null }
   const contextual = await call('management.handle', { method: 'GET', path: 'api/jobs', query: '', content_type: null, headers: [] }, Buffer.alloc(0), 'management', largeContext)
-  assert.equal(contextual.result.status, 200); assert.ok(!contextual.payload.includes('fixture-private-context')); check('RPC v7 carries large request context separately from metadata and business JSON')
-  scheduler.verify(); check('RPC v7 waits for execution grants and releases consumed callback results')
-  await call('plugin.reconcile', {}, Buffer.alloc(0), 'maintenance'); check('Maintenance v1 runs without an entry request context with the RPC v7 120-second budget')
+  assert.equal(contextual.result.status, 200); assert.ok(!contextual.payload.includes('fixture-private-context')); check('RPC v9 carries large request context separately from metadata and business JSON')
+  scheduler.verify(); check('RPC v9 waits for execution grants and releases consumed callback results')
+  await call('plugin.reconcile', {}, Buffer.alloc(0), 'maintenance'); check('Maintenance v1 runs without an entry request context with the RPC v9 120-second budget')
   assert.equal((await request('ops-focus',{id:'good'})).status,200)
   assert.equal((await request('ops-focus')).value.id,'good')
   assert.equal((await request('ops-summary')).value.version,1)

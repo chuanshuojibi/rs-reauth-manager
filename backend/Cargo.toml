@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 rustix = { version = "1.1.5", features = ["time"] }
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "00339036a06b4cd1962f5ec916296bd1584c5a8d", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "85a9ab52329f33c520a45e10196f9f27a1710cee", features = ["io"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
