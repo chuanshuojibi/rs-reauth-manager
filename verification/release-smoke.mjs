@@ -90,7 +90,7 @@ try {
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/email-begin'))
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/email-code'))
   assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/import-phone'))
-  assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/import-email-code'))
+  assert.ok(registration.routes.some(route => route.method === 'POST' && route.path === 'api/reauth-email-code'))
   assert.ok(!registration.resources.some(resource => resource.path.includes('runtime')))
   const configCall = (method, path, body) => call('management.handle', { method, path, query: '', content_type: body ? 'application/json' : null, headers: [] }, body ? Buffer.from(JSON.stringify(body)) : Buffer.alloc(0), 'management')
   assert.equal(JSON.parse((await configCall('GET', 'api/jobs')).payload).emailCodePolicy, 'wait')
