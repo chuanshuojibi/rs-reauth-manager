@@ -1,6 +1,6 @@
 import type { SchedulingPolicy, EmailCodePolicy, AutomationConfig, ImportRequest, EmailChangeRequest, DegradeConfig, DegradeCycle, DegradeManualAction, GroupOption } from '../../types'
 import { request, isRecord } from '../request'
-import { parseAccounts, parseConfig, parseJobs, parseTick, parseOptions, parseEmailChanges, parseEmailCredentials, parseEmailSettings, parseMailConfig, parseMailDomains } from '../schemas/reauth'
+import { parseAccounts, parseConfig, parseJobs, parseTick, parseOptions, parseEmailChanges, parseEmailCredentials, parseEmailSettings, parseMailConfig, parseMailDomains, parseLogs, parseLogDetail } from '../schemas/reauth'
 
 export const api = {
   emailSettings: () => request('GET', 'api/email-settings').then(parseEmailSettings),
@@ -54,4 +54,7 @@ export const api = {
   saveDegradeConfig: (config: DegradeConfig) => request('POST', 'api/degrade-config', config) as Promise<{ config: DegradeConfig; imported?: number }>,
   degradeImport: () => request('POST', 'api/degrade-import', {}) as Promise<{ imported: number }>,
   degradeAction: (accountId: string, action: DegradeManualAction, requestId: string) => request('POST', 'api/degrade-action', { accountId, action, requestId }) as Promise<{ cycle: DegradeCycle }>,
+  logs: () => request('GET', 'api/logs').then(parseLogs),
+  logDetail: (requestId: string) => request('POST', 'api/log-detail', { requestId }).then(parseLogDetail),
+  clearLogs: () => request('POST', 'api/logs-clear', { confirmation: 'clear_logs' }) as Promise<{ cleared: number }>,
 }

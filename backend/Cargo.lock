@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "reauth-manager"
-version = "0.14.56"
+version = "0.14.57"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

@@ -6,8 +6,9 @@ import AutomationPage from './components/AutomationPage.vue'
 import ImportPage from './components/ImportPage.vue'
 import EmailChangePage from './components/EmailChangePage.vue'
 import DegradeCyclePage from './components/DegradeCyclePage.vue'
+import LogsPage from './components/LogsPage.vue'
 import JobLogs from './components/JobLogs.vue'
-import { Search, RefreshCw, KeyRound, Square, X, LogOut, CircleCheck, ListChecks, Settings2, UserPlus, Inbox, Hourglass, CircleX, ShieldAlert, Layers, Mail } from '@lucide/vue'
+import { Search, RefreshCw, KeyRound, Square, X, LogOut, CircleCheck, ListChecks, Settings2, UserPlus, Inbox, Hourglass, CircleX, ShieldAlert, Layers, Mail, ScrollText } from '@lucide/vue'
 import { ZConfigProvider } from '@codex-proxy/ui/config-provider'
 import { zhHans } from '@codex-proxy/ui/locale'
 import { ZButton } from '@codex-proxy/ui/button'
@@ -27,7 +28,7 @@ import { useReauthManager } from './useReauthManager'
 import { api } from './api'
 import type { Account } from './types'
 
-const section = ref<'accounts' | 'config' | 'import' | 'email' | 'degrade'>('accounts')
+const section = ref<'accounts' | 'config' | 'import' | 'email' | 'degrade' | 'logs'>('accounts')
 const { accounts, jobs, blockedAccountIds, selected, loading, busy, enabled, error, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageSelected, pageIndeterminate, loaded, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback } = useReauthManager()
 const logRequestId = ref('')
 const logJob = computed(() => jobs.value.find(job => job.requestId === logRequestId.value))
@@ -88,6 +89,7 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
         <ZButton :type="section === 'import' ? 'primary' : 'default'" :variant="section === 'import' ? 'solid' : 'plain'" @click="section = 'import'"><template #icon><UserPlus :size="16" /></template>账号导入</ZButton>
         <ZButton :type="section === 'email' ? 'primary' : 'default'" :variant="section === 'email' ? 'solid' : 'plain'" @click="section = 'email'"><template #icon><KeyRound :size="16" /></template>账户邮箱换绑</ZButton>
         <ZButton :type="section === 'degrade' ? 'primary' : 'default'" :variant="section === 'degrade' ? 'solid' : 'plain'" @click="section = 'degrade'"><template #icon><Hourglass :size="16" /></template>降智闭环</ZButton>
+        <ZButton :type="section === 'logs' ? 'primary' : 'default'" :variant="section === 'logs' ? 'solid' : 'plain'" @click="section = 'logs'"><template #icon><ScrollText :size="16" /></template>运行日志</ZButton>
       </nav>
       <ZSwitch class="master-switch" :model-value="enabled" :disabled="busy" :label="enabled ? '插件已开启' : '插件已关闭'" title="关闭后停止当前队列，并阻止新的重新授权任务" aria-label="插件总开关" @update:model-value="setEnabled" />
     </header>
@@ -105,9 +107,10 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
     </ZCard>
     <Notice v-if="section !== 'accounts' && error" tone="danger" role="alert">{{ error }}</Notice>
     <AutomationPage v-if="section === 'config'" :enabled="enabled" :accounts="accounts" @saved="load" />
-    <ImportPage v-if="section === 'import'" :enabled="enabled" :jobs="jobs" @submitted="load" />
+    <ImportPage v-if="section === 'import'" :enabled="enabled" :jobs="jobs" @submitted="load" @open-logs="section = 'logs'" />
     <EmailChangePage v-if="section === 'email'" :enabled="enabled" :jobs="jobs" />
-    <DegradeCyclePage v-if="section === 'degrade'" :enabled="enabled" :accounts="accounts" />
+    <DegradeCyclePage v-if="section === 'degrade'" :enabled="enabled" :accounts="accounts" @open-logs="section = 'logs'" />
+    <LogsPage v-if="section === 'logs'" :accounts="accounts" />
     <section v-show="section === 'accounts'" class="accounts-page" aria-label="账号重新授权列表">
       <div class="stats" role="group" aria-label="授权任务统计">
         <StatTile v-for="tile in tiles" :key="tile.key" :label="tile.label" :value="tile.value" :caption="tile.caption" :tone="tile.tone" :icon="tile.icon" :hint="tile.hint" :pressed="filter === tile.key" @select="showResults(tile.key)" />

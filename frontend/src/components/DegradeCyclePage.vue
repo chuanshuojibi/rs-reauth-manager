@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { RefreshCw, Play, LogOut, Ban, CheckCircle2, Save, Import } from '@lucide/vue'
+import { RefreshCw, Play, LogOut, Ban, CheckCircle2, Save, Trash2, ChevronDown, ChevronRight, ScrollText } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZCard } from '@codex-proxy/ui/card'
 import { ZInput } from '@codex-proxy/ui/input'
@@ -14,6 +14,7 @@ import { defaultDegradeConfig } from '../types'
 import { requestId } from '../utilities/requestId'
 
 const props = defineProps<{ enabled: boolean; accounts: Account[] }>()
+const emit = defineEmits<{ openLogs: [] }>()
 const config = ref<DegradeConfig>(defaultDegradeConfig())
 const cycles = ref<DegradeCycle[]>([])
 const groups = ref<GroupOption[]>([])
@@ -22,6 +23,12 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
+const expanded = ref<Record<string, boolean>>({})
+
+const hasAccount = (id: string) => props.accounts.some(x => x.id === id)
+const isActiveState = (s: DegradeCycle['state']) => ['logging_out', 'cooling', 'reauthing', 'rechecking'].includes(s)
+const toggleTimeline = (id: string) => { expanded.value = { ...expanded.value, [id]: !expanded.value[id] } }
+const formatTime = (at: number) => new Date(at).toLocaleString('zh-CN', { hour12: false })
 
 const accountLabel = (id: string) => {
   const a = props.accounts.find(x => x.id === id)
@@ -72,6 +79,11 @@ const groupOptions = (emptyLabel: string, current: string) => {
 }
 const degradedGroupOptions = computed(() => groupOptions('留空（仅接收事件推送）', config.value.degradedGroupId))
 const normalGroupOptions = computed(() => groupOptions('留空（原地重新启用）', config.value.normalGroupId))
+
+const recheckEnableTemporarily = computed({
+  get: () => !!config.value.recheckEnableTemporarily,
+  set: (value: boolean) => { config.value.recheckEnableTemporarily = value },
+})
 
 const activeCount = computed(() => cycles.value.filter(c => ['logging_out', 'cooling', 'reauthing', 'rechecking'].includes(c.state)).length)
 
@@ -147,7 +159,10 @@ onMounted(load)
         <h2 class="page-title">降智冷却闭环</h2>
         <p class="muted">降智 → 停用并退登（保留 notes）→ 冷却 {{ config.cooldownHours }} 小时 → 自动重登（保持停用）→ 复检归位（当前活跃：{{ activeCount }}）</p>
       </div>
-      <ZButton :loading="loading" :disabled="busy" @click="load"><template #icon><RefreshCw :size="15" /></template>刷新</ZButton>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <ZButton variant="plain" @click="emit('openLogs')"><template #icon><ScrollText :size="15" /></template>查看总日志</ZButton>
+        <ZButton :loading="loading" :disabled="busy" @click="load"><template #icon><RefreshCw :size="15" /></template>刷新</ZButton>
+      </div>
     </div>
 
     <Notice v-if="!props.enabled" tone="warning">插件总开关已关闭，闭环调度暂停</Notice>
@@ -157,6 +172,7 @@ onMounted(load)
     <ZCard as="div" class="settings-card" title="闭环参数">
       <div class="settings-fields">
         <ZSwitch v-model="config.enabled" label="开启降智退登冷却闭环" />
+        <ZSwitch v-model="recheckEnableTemporarily" label="复检时临时启用账号（仅复检期间启用，仍降智或异常自动停用回原状）" />
         <div class="form-grid">
           <label class="field-label">冷却时间（小时）<ZInput v-model="cooldownHours" type="number" min="1" max="168" /></label>
           <label class="field-label">降智信号分组（方案 A）<ZSelect v-model="config.degradedGroupId" :options="degradedGroupOptions" aria-label="降智信号分组" /></label>
@@ -173,21 +189,38 @@ onMounted(load)
 
     <ZCard as="div" class="settings-card" title="账号闭环状态">
       <p v-if="!cycles.length" class="muted">暂无降智闭环记录</p>
-      <div v-for="c in cycles" :key="c.accountId" class="cycle-row" style="padding: 12px 0; border-bottom: 1px solid var(--border-color, #e5e7eb); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;">
-        <div>
-          <strong>{{ accountLabel(c.accountId) }}</strong>
-          <ZTag :type="stateTone(c.state)" size="small" style="margin-left: 8px">{{ stateLabel[c.state] }}</ZTag>
-          <div class="muted" style="font-size: 12px; margin-top: 4px">
-            轮次 {{ c.round }} · 累计降智 {{ c.totalDegraded }} / 恢复 {{ c.totalRecovered }} · 剩余冷却 {{ countdown(c.cooldownUntil) }}
-            <span v-if="c.lastVerdict"> · 上次结论：{{ c.lastVerdict }}</span>
+      <div v-for="c in cycles" :key="c.accountId" class="cycle-row" style="padding: 12px 0; border-bottom: 1px solid var(--border-color, #e5e7eb);">
+        <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;">
+          <div>
+            <strong>{{ accountLabel(c.accountId) }}</strong>
+            <ZTag :type="stateTone(c.state)" size="small" style="margin-left: 8px">{{ stateLabel[c.state] }}</ZTag>
+            <ZTag v-if="c.recheckTempEnabled" type="info" size="small" style="margin-left: 6px">临时启用复检中</ZTag>
+            <ZTag v-if="!hasAccount(c.accountId)" size="small" style="margin-left: 6px">已不在列表</ZTag>
+            <div class="muted" style="font-size: 12px; margin-top: 4px">
+              轮次 {{ c.round }} · 累计降智 {{ c.totalDegraded }} / 恢复 {{ c.totalRecovered }} · 剩余冷却 {{ countdown(c.cooldownUntil) }}
+              <span v-if="c.lastVerdict"> · 上次结论：{{ c.lastVerdict }}</span>
+              <button v-if="c.timeline?.length" type="button" style="margin-left: 8px; background: none; border: none; padding: 0; color: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 2px; font-size: 12px; text-decoration: underline;" @click="toggleTimeline(c.accountId)">
+                <component :is="expanded[c.accountId] ? ChevronDown : ChevronRight" :size="13" />
+                闭环记录（{{ c.timeline.length }}）
+              </button>
+            </div>
+            <div v-if="c.lastError" class="danger" style="font-size: 12px">{{ c.lastError }}</div>
           </div>
-          <div v-if="c.lastError" class="danger" style="font-size: 12px">{{ c.lastError }}</div>
+          <div class="account-actions" style="display: flex; gap: 6px; flex-wrap: wrap;">
+            <ZButton size="small" type="primary" variant="plain" :disabled="busy || !['cooling', 'review'].includes(c.state)" @click="runAction(c.accountId, 'trigger_now')"><template #icon><Play :size="14" /></template>立即重登复检</ZButton>
+            <ZButton size="small" type="danger" variant="plain" :disabled="busy || !['review', 'cooling', 'cancelled'].includes(c.state)" @click="runAction(c.accountId, 'retry_logout')"><template #icon><LogOut :size="14" /></template>重新退登</ZButton>
+            <ZButton size="small" variant="plain" :disabled="busy || c.state === 'normal' || c.state === 'cancelled'" @click="runAction(c.accountId, 'cancel')"><template #icon><Ban :size="14" /></template>取消冷却</ZButton>
+            <ZButton size="small" type="success" variant="plain" :disabled="busy || !hasAccount(c.accountId)" @click="runAction(c.accountId, 'force_enable')"><template #icon><CheckCircle2 :size="14" /></template>强制启用</ZButton>
+            <ZButton v-if="!isActiveState(c.state)" size="small" variant="plain" :disabled="busy" @click="runAction(c.accountId, 'remove')"><template #icon><Trash2 :size="14" /></template>移除</ZButton>
+          </div>
         </div>
-        <div class="account-actions" style="display: flex; gap: 6px; flex-wrap: wrap;">
-          <ZButton size="small" type="primary" variant="plain" :disabled="busy || !['cooling', 'review'].includes(c.state)" @click="runAction(c.accountId, 'trigger_now')"><template #icon><Play :size="14" /></template>立即重登复检</ZButton>
-          <ZButton size="small" type="danger" variant="plain" :disabled="busy || !['review', 'cooling', 'cancelled'].includes(c.state)" @click="runAction(c.accountId, 'retry_logout')"><template #icon><LogOut :size="14" /></template>重新退登</ZButton>
-          <ZButton size="small" variant="plain" :disabled="busy || c.state === 'normal' || c.state === 'cancelled'" @click="runAction(c.accountId, 'cancel')"><template #icon><Ban :size="14" /></template>取消冷却</ZButton>
-          <ZButton size="small" type="success" variant="plain" :disabled="busy" @click="runAction(c.accountId, 'force_enable')"><template #icon><CheckCircle2 :size="14" /></template>强制启用</ZButton>
+        <div v-if="expanded[c.accountId] && c.timeline?.length" style="margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--bg-subtle, #f8fafc); border: 1px solid var(--border-color, #e5e7eb); max-height: 240px; overflow: auto;">
+          <div v-for="(ev, idx) in [...c.timeline].reverse()" :key="idx" style="font-size: 12px; line-height: 1.6; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline;">
+            <span class="muted">[{{ formatTime(ev.at) }}]</span>
+            <ZTag size="small" :type="stateTone(ev.state)">{{ stateLabel[ev.state] }}</ZTag>
+            <span class="muted">R{{ ev.round }}</span>
+            <span>{{ ev.message }}</span>
+          </div>
         </div>
       </div>
     </ZCard>

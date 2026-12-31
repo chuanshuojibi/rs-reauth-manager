@@ -1,4 +1,4 @@
-import type { Account, Job, EmailCodePolicy, AutomationConfig, Options, EmailChangeRecord } from '../../types'
+import type { Account, Job, EmailCodePolicy, AutomationConfig, Options, EmailChangeRecord, LogSummary, LogDetail } from '../../types'
 import { schedulingKeys, schedulingPolicy, type SchedulingPolicy } from '../../types'
 import { normalizeEmailSuffix } from '../../utilities/emailSuffix'
 import { isRecord } from '../request'
@@ -118,4 +118,29 @@ export function parseMailDomains(value: unknown): string[] {
       !value.domains.every(d => typeof d === 'string' && d && normalizeEmailSuffix(d) === d))
     throw new Error('OmniMail 收件域名格式无效')
   return value.domains
+}
+
+function logSummary(value: unknown): value is LogSummary {
+  return isRecord(value) && typeof value.requestId === 'string' && typeof value.accountId === 'string'
+    && typeof value.label === 'string' && typeof value.kind === 'string'
+    && typeof value.automatic === 'boolean' && typeof value.degrade === 'boolean'
+    && typeof value.status === 'string' && typeof value.step === 'string' && typeof value.message === 'string'
+    && nullableTime(value.startedAt) && nullableTime(value.finishedAt)
+    && typeof value.logCount === 'number' && Number.isSafeInteger(value.logCount) && value.logCount >= 0
+    && (value.source === 'queue' || value.source === 'archive')
+}
+export function parseLogs(value: unknown): { entries: LogSummary[]; maxArchived: number; now: number } {
+  if (!isRecord(value) || !Array.isArray(value.entries) || !value.entries.every(logSummary))
+    throw new Error('运行日志列表格式无效')
+  return {
+    entries: value.entries,
+    maxArchived: typeof value.maxArchived === 'number' ? value.maxArchived : 160,
+    now: typeof value.now === 'number' ? value.now : Date.now(),
+  }
+}
+export function parseLogDetail(value: unknown): LogDetail {
+  if (!isRecord(value) || !logSummary(value.entry) || !Array.isArray(value.logs)
+    || !value.logs.every(log => isRecord(log) && typeof log.at === 'number' && Number.isSafeInteger(log.at) && log.at >= 0 && typeof log.message === 'string'))
+    throw new Error('任务日志详情格式无效')
+  return value as unknown as LogDetail
 }

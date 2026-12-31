@@ -44,20 +44,29 @@ export interface EmailChangeRecord {
   step: string; message: string; createdAt: number; hasCredentials: boolean; logs?: { at: number; message: string }[]
 }
 export type DegradeCycleState = 'normal' | 'logging_out' | 'cooling' | 'reauthing' | 'rechecking' | 'review' | 'cancelled'
-export type DegradeManualAction = 'trigger_now' | 'retry_logout' | 'cancel' | 'force_enable'
+export type DegradeManualAction = 'trigger_now' | 'retry_logout' | 'cancel' | 'force_enable' | 'remove'
 export interface GroupOption { id: string; name: string }
 export interface DegradeConfig {
   enabled: boolean; cooldownHours: number; degradedGroupId: string; normalGroupId: string
-  jzjcPluginId: string; maxRecheckRetries: number; maxRounds: number
+  jzjcPluginId: string; maxRecheckRetries: number; maxRounds: number; recheckEnableTemporarily?: boolean
 }
 export const defaultDegradeConfig = (): DegradeConfig => ({
   enabled: false, cooldownHours: 50, degradedGroupId: '', normalGroupId: '',
-  jzjcPluginId: 'personal.modeltrace-health', maxRecheckRetries: 1, maxRounds: 0,
+  jzjcPluginId: 'personal.modeltrace-health', maxRecheckRetries: 1, maxRounds: 0, recheckEnableTemporarily: false,
 })
 export interface DegradeTimelineEvent { at: number; round: number; event: string; state: DegradeCycleState; message: string }
 export interface DegradeCycle {
   accountId: string; state: DegradeCycleState; cycleId: string; round: number
   totalDegraded: number; totalRecovered: number; degradedAt: number | null; loggedOutAt: number | null
   cooldownUntil: number | null; lastVerdict: string | null; lastError: string | null
-  updatedAt: number; timeline: DegradeTimelineEvent[]
+  recheckTempEnabled?: boolean; updatedAt: number; timeline: DegradeTimelineEvent[]
+}
+export interface LogSummary {
+  requestId: string; accountId: string; label: string; kind: string
+  automatic: boolean; degrade: boolean; status: string; step: string; message: string
+  startedAt: number | null; finishedAt: number | null; logCount: number; source: 'queue' | 'archive'
+}
+export interface LogDetail {
+  entry: LogSummary
+  logs: { at: number; message: string }[]
 }

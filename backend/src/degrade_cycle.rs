@@ -77,6 +77,9 @@ pub struct DegradeConfig {
     pub max_recheck_retries: u8,
     /// 连续降智多少轮后转为人工核对（0 表示不限制，持续循环）
     pub max_rounds: u32,
+    /// 复检期间是否临时启用账号（默认关闭，使用 cpr-jzjc 的 allowDisabled 复检）
+    #[serde(default)]
+    pub recheck_enable_temporarily: bool,
 }
 
 impl Default for DegradeConfig {
@@ -89,6 +92,7 @@ impl Default for DegradeConfig {
             jzjc_plugin_id: "personal.modeltrace-health".into(),
             max_recheck_retries: 1,
             max_rounds: 0,
+            recheck_enable_temporarily: false,
         }
     }
 }
@@ -181,6 +185,9 @@ pub struct AccountCycle {
     /// 出现新的降智 job 时不受影响
     #[serde(default)]
     pub suppressed_source_job_id: Option<String>,
+    /// 本轮复检是否由闭环临时启用了账号（复检仍降智/异常/超时时需自动停用回原状）
+    #[serde(default)]
+    pub recheck_temp_enabled: bool,
     pub timeline: Vec<TimelineEvent>,
 }
 
@@ -210,6 +217,7 @@ impl Default for AccountCycle {
             seen_source_job_ids: vec![],
             group_signal_active: false,
             suppressed_source_job_id: None,
+            recheck_temp_enabled: false,
             timeline: vec![],
         }
     }
@@ -284,6 +292,7 @@ pub enum DegradeManualAction {
     RetryLogout,
     Cancel,
     ForceEnable,
+    Remove,
 }
 
 pub async fn load_config(host: &HostClient) -> Result<(DegradeConfig, Option<u64>), PluginFault> {
@@ -763,10 +772,17 @@ pub async fn on_job_finished(host: &HostClient, job: &Job) -> Result<(), PluginF
             cycle.last_error = None;
             cycle.push_event(
                 "reauth_succeeded",
-                "重新授权写回成功（保持停用），准备触发复检",
+                if cfg.recheck_enable_temporarily {
+                    "重新授权写回成功，准备临时启用并触发复检"
+                } else {
+                    "重新授权写回成功（保持停用），准备触发复检"
+                },
             );
             save_account(host, &cycle, version).await?;
             let _ = trigger_recheck(host, &cfg, &mut cycle).await;
+            if let Ok((Some(_), next_ver)) = load_account(host, &cycle.account_id).await {
+                let _ = save_account(host, &cycle, next_ver).await;
+            }
         } else {
             cycle.state = CycleState::Review;
             cycle.last_error = Some(job.message.clone());
@@ -840,12 +856,24 @@ pub async fn handle_action(host: &HostClient, payload: &[u8]) -> Result<Value, P
             }
             admin(host, "POST", "/api/admin/accounts/batch-update", Some(body)).await?;
             cycle.suppressed_source_job_id = cycle.source_cpr_job_id.clone();
+            cycle.recheck_temp_enabled = false;
             cycle.state = CycleState::Normal;
             cycle.cooldown_until = None;
             cycle.last_verdict = Some("manual_override".into());
             cycle.last_error = None;
             cycle.push_event("manual_force_enable", "管理员强制启用账号并归位正常状态");
             save_account(host, &cycle, version).await?;
+        }
+        DegradeManualAction::Remove => {
+            if cycle.state.is_active() {
+                return Err(fault("进行中的闭环记录请先取消冷却后再移除"));
+            }
+            let (mut index, index_ver) = load_index(host).await?;
+            index.account_ids.retain(|id| id != &cycle.account_id);
+            save_index(host, &index, index_ver).await?;
+            cycle.state = CycleState::Cancelled;
+            cycle.push_event("manual_remove", "管理员已从闭环列表移除该记录");
+            return Ok(json!({ "removed": cycle.account_id }));
         }
     }
     Ok(json!({ "cycle": cycle }))
@@ -994,6 +1022,7 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
                 if time.saturating_sub(cycle.recheck_started_at.unwrap_or(time))
                     > DEFAULT_RECHECK_TIMEOUT_MS
                 {
+                    restore_disabled_if_temp(host, &mut cycle).await;
                     cycle.state = CycleState::Review;
                     cycle.last_error = Some("等待 cpr-jzjc 复检结果超时".into());
                     cycle.push_event("recheck_timeout", "复检超时，保持停用并转人工核对");
@@ -1024,11 +1053,51 @@ pub async fn tick(host: &HostClient, queue: &Queue) -> Result<(), PluginFault> {
     Ok(())
 }
 
+async fn restore_disabled_if_temp(host: &HostClient, cycle: &mut AccountCycle) {
+    if !cycle.recheck_temp_enabled {
+        return;
+    }
+    let body = json!({ "accountIds": [&cycle.account_id], "enabled": false });
+    if admin(host, "POST", "/api/admin/accounts/batch-update", Some(body))
+        .await
+        .is_ok()
+    {
+        cycle.recheck_temp_enabled = false;
+        cycle.push_event("recheck_temp_disabled", "复检未恢复，已自动停用回原状态");
+    }
+}
+
+fn is_disabled_recheck_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.contains("未启用")
+        || text.contains("已停用")
+        || lower.contains("account_disabled")
+        || lower.contains("no_available_provider")
+        || lower.contains("schedule_blocked")
+}
+
 async fn trigger_recheck(
     host: &HostClient,
     cfg: &DegradeConfig,
     cycle: &mut AccountCycle,
 ) -> Result<(), PluginFault> {
+    if cfg.recheck_enable_temporarily && !cycle.recheck_temp_enabled {
+        let enable_body = json!({ "accountIds": [&cycle.account_id], "enabled": true });
+        match admin(host, "POST", "/api/admin/accounts/batch-update", Some(enable_body)).await {
+            Ok(_) => {
+                cycle.recheck_temp_enabled = true;
+                cycle.push_event("recheck_temp_enabled", "已临时启用账号以便执行降智复检");
+            }
+            Err(err) => {
+                cycle.last_error = Some(format!("复检前临时启用账号失败：{}", err.message));
+                cycle.push_event(
+                    "recheck_temp_enable_failed",
+                    cycle.last_error.clone().unwrap_or_default(),
+                );
+                return Ok(());
+            }
+        }
+    }
     let req_id = cycle
         .recheck_request_id
         .clone()
@@ -1040,7 +1109,7 @@ async fn trigger_recheck(
     let body = json!({
         "accountIds": [&cycle.account_id],
         "requestId": req_id,
-        // 闭环重登后账号保持停用，复检须允许检测停用账号（jzjc 侧 opt-in 字段）
+        // 闭环重登后账号默认保持停用，复检须允许检测停用账号（jzjc 侧 opt-in 字段）
         "allowDisabled": true,
     });
     match admin(host, "POST", &path, Some(body)).await {
@@ -1056,15 +1125,25 @@ async fn trigger_recheck(
                     "recheck_submitted",
                     format!("已触发 cpr-jzjc 复检任务 {id}"),
                 );
+                let dispatch_path = format!(
+                    "/api/admin/plugins/{}/management/api/dispatch",
+                    cfg.jzjc_plugin_id
+                );
+                let _ = admin(host, "POST", &dispatch_path, Some(json!({}))).await;
             }
             Ok(())
         }
         Err(err) => {
-            cycle.last_error = Some(err.message.clone());
-            cycle.push_event(
-                "recheck_submit_deferred",
-                format!("触发复检暂未成功，稍后重试：{}", err.message),
-            );
+            let msg = if !cfg.recheck_enable_temporarily && is_disabled_recheck_error(&err.message) {
+                format!(
+                    "复检提交被拒绝（{}），可在闭环参数开启「复检时临时启用账号」后重试",
+                    err.message
+                )
+            } else {
+                err.message.clone()
+            };
+            cycle.last_error = Some(msg.clone());
+            cycle.push_event("recheck_submit_deferred", format!("触发复检暂未成功，稍后重试：{msg}"));
             Ok(())
         }
     }
@@ -1100,6 +1179,11 @@ async fn poll_recheck(
         return Ok(());
     }
     let verdict = job["verdict"].as_str().unwrap_or("unknown");
+    let job_error = job["error"]
+        .as_str()
+        .or_else(|| job["message"].as_str())
+        .or_else(|| job["failure"]["code"].as_str())
+        .unwrap_or_default();
     cycle.last_verdict = Some(verdict.to_owned());
     match verdict {
         "no_match" => {
@@ -1109,6 +1193,7 @@ async fn poll_recheck(
             }
             admin(host, "POST", "/api/admin/accounts/batch-update", Some(body)).await?;
             cycle.suppressed_source_job_id = cycle.source_cpr_job_id.clone();
+            cycle.recheck_temp_enabled = false;
             cycle.state = CycleState::Normal;
             cycle.total_recovered = cycle.total_recovered.saturating_add(1);
             cycle.cooldown_until = None;
@@ -1117,10 +1202,20 @@ async fn poll_recheck(
             save_account(host, cycle, version).await?;
         }
         "degraded" => {
+            restore_disabled_if_temp(host, cycle).await;
             cycle.push_event("still_degraded", "复检仍降智，进入下一轮退登冷却");
             start_logout_round(host, cfg, cycle, version, Some(job_id), now()).await?;
         }
         _ => {
+            if !cfg.recheck_enable_temporarily && is_disabled_recheck_error(job_error) {
+                cycle.state = CycleState::Review;
+                cycle.last_error = Some(format!(
+                    "复检因账号停用被跳过（{job_error}），可在闭环参数开启「复检时临时启用账号」后重试"
+                ));
+                cycle.push_event("recheck_disabled_blocked", cycle.last_error.clone().unwrap_or_default());
+                save_account(host, cycle, version).await?;
+                return Ok(());
+            }
             if cycle.recheck_retries < cfg.max_recheck_retries {
                 cycle.recheck_retries = cycle.recheck_retries.saturating_add(1);
                 cycle.recheck_job_id = None;
@@ -1134,8 +1229,13 @@ async fn poll_recheck(
                     ),
                 );
             } else {
+                restore_disabled_if_temp(host, cycle).await;
                 cycle.state = CycleState::Review;
-                cycle.last_error = Some(format!("复检未得出明确结论（{status} / {verdict}）"));
+                cycle.last_error = Some(if job_error.is_empty() {
+                    format!("复检未得出明确结论（{status} / {verdict}）")
+                } else {
+                    format!("复检未得出明确结论（{status} / {verdict}：{job_error}）")
+                });
                 cycle.push_event("recheck_review", "复检异常或证据不足，保持停用转人工核对");
             }
             save_account(host, cycle, version).await?;
@@ -1280,5 +1380,14 @@ mod tests {
         assert!(!is_degrade_reauth_job(&logout));
         assert!(is_degrade_job(&logout));
         assert!(!is_degrade_job(&auto));
+    }
+
+    #[test]
+    fn disabled_recheck_error_classifier_matches_expected_reasons() {
+        assert!(is_disabled_recheck_error("账户未启用或不支持检测：a"));
+        assert!(is_disabled_recheck_error("账户不存在、已停用或提供方已变化"));
+        assert!(is_disabled_recheck_error("no_available_provider"));
+        assert!(is_disabled_recheck_error("schedule_blocked"));
+        assert!(!is_disabled_recheck_error("request_timeout"));
     }
 }

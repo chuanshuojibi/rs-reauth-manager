@@ -240,6 +240,9 @@ async function callback(meta, payload) {
       assert.equal(meta.params.method, 'POST'); assert.equal(data.allowDisabled, true)
       dataReply = { submitted: [`recheck-${data.accountIds[0]}`] }
     }
+    else if (url.pathname === '/api/admin/plugins/personal.modeltrace-health/management/api/dispatch') {
+      assert.equal(meta.params.method, 'POST'); dataReply = { ok: true }
+    }
     else if (url.pathname === '/api/admin/accounts/oauth/complete') {
       assert.equal(meta.params.method, 'POST'); assert.deepEqual(Object.keys(data).sort(), ['callbackUrl', 'flowId', 'provider']); completes.push(structuredClone(data)); const a = accounts.find(a => `flow_${a.id}` === data.flowId)
       assert.ok(a); a.status = 'normal'; a.accessTokenExpiresAt = '2026-10-24T00:00:00Z'; dataReply = { accountId: a.id }; status = 201
@@ -309,7 +312,7 @@ const check = name => { passed++; console.log(`PASS ${name}`) }
 try {
   await start()
   check('RPC v9 handshake uses SDK default stage budgets')
-  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 34); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/omnimail-check')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-phone')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
+  const reg = JSON.parse((await call('management.register', {}, Buffer.alloc(0), 'registration')).payload.toString()); assert.equal(reg.resources.length, 3); assert.equal(reg.routes.length, 37); assert.ok(reg.routes.some(r => r.method === 'GET' && r.path === 'api/logs')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/log-detail')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logs-clear')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/omnimail-check')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-phone')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/workspace-detect')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/logout')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/import-batch')); assert.ok(reg.routes.some(r => r.path === 'api/email-begin')); assert.ok(reg.routes.some(r => r.method === 'POST' && r.path === 'api/reauth-email-code')); assert.ok(!reg.resources.some(r => r.path.includes('runtime'))); check('Only UI resources are exposed, protocol runtime stays private')
   const largeContext = { method: 'GET', uri: '/plugin/api/jobs', http_version: 'HTTP/1.1', headers: [{ name: 'x-fixture', value: Buffer.alloc(70000, 'x').toString('base64') }], peer_addr: null, client_ip: null }
   const contextual = await call('management.handle', { method: 'GET', path: 'api/jobs', query: '', content_type: null, headers: [] }, Buffer.alloc(0), 'management', largeContext)
   assert.equal(contextual.result.status, 200); assert.ok(!contextual.payload.includes('fixture-private-context')); check('RPC v9 carries large request context separately from metadata and business JSON')
@@ -1459,6 +1462,19 @@ try {
   assert.equal(degradeManualDone.status, 'success', degradeManualDone.message)
   assert.equal(degradeManual.enabled, false)
   assert.equal(records.get(`degrade-account/${degradeManual.id}`).value.state, 'rechecking')
+  assert.equal(records.get(`degrade-account/${degradeManual.id}`).value.recheckJobId, `recheck-${degradeManual.id}`)
+  // 模拟任务离开队列后仍可从持久归档读取完整日志
+  const archivedReqId = degradeManualJob.requestId
+  queueState().jobs = queueState().jobs.filter(j => j.requestId !== archivedReqId)
+  const logsRes = await request('logs')
+  assert.equal(logsRes.status, 200)
+  assert.ok(logsRes.value.entries.some(e => e.requestId === archivedReqId && e.source === 'archive' && e.degrade === true && e.logCount > 0))
+  const detailRes = await request('log-detail', { requestId: archivedReqId })
+  assert.equal(detailRes.status, 200)
+  assert.ok(detailRes.value.logs.length > 0)
+  const clearRes = await request('logs-clear', { confirmation: 'clear_logs' })
+  assert.equal(clearRes.status, 200)
+  assert.ok(clearRes.value.cleared >= 1)
   // 模拟冷却到期入队（含存量已排队的 automatic=true 闭环任务）且途中修改普通自动授权配置
   const legacyReq = `degrade-reauth-${randomUUID()}:${degradeAuto.id}`
   records.get(`degrade-account/${degradeAuto.id}`).value.state = 'reauthing'

@@ -6,6 +6,7 @@ mod diagnostics;
 mod email_change;
 mod host;
 mod importing;
+mod log_archive;
 mod logout;
 mod metrics;
 mod omnimail;
@@ -327,6 +328,9 @@ fn registration() -> ManagementRegistration {
             ("POST", "api/degrade-event"),
             ("POST", "api/degrade-action"),
             ("POST", "api/degrade-import"),
+            ("GET", "api/logs"),
+            ("POST", "api/log-detail"),
+            ("POST", "api/logs-clear"),
         ]
         .into_iter()
         .map(|(m, p)| ManagementRoute {
@@ -558,6 +562,7 @@ impl Manager {
         email_change::recover(host).await?;
         let (mut queue, version) = host::load(host).await?;
         let mut changed = queue.migrate_logout_holds();
+        let mut interrupted = Vec::new();
         for job in &mut queue.jobs {
             if job.active() {
                 job.finish("interrupted", "插件进程已重启，请先检查原账号后手动重试");
@@ -566,11 +571,13 @@ impl Manager {
                         .auto_attempts
                         .insert(job.account_id.clone(), automation::Attempt::BLOCK);
                 }
+                interrupted.push(job.clone());
                 changed = true;
             }
         }
         if changed {
-            host::save(host, &queue, version).await?
+            host::save(host, &queue, version).await?;
+            log_archive::record_many(host, &interrupted).await;
         }
         self.recovered = true;
         Ok(())
@@ -834,6 +841,9 @@ impl Manager {
             } else {
                 host::save(host, &queue, version).await?;
             }
+            if !finished_clone.active() {
+                let _ = log_archive::record(host, &finished_clone).await;
+            }
             let _ = degrade_cycle::on_job_finished(host, &finished_clone).await;
             if self.worker.is_none() {
                 let loaded = host::load(host).await?;
@@ -934,6 +944,7 @@ impl Manager {
                     }
                     host::save(host, &latest, version).await?;
                     if let Some(job) = finished.as_ref() {
+                        let _ = log_archive::record(host, job).await;
                         let _ = degrade_cycle::on_job_finished(host, job).await;
                     }
                     let loaded = host::load(host).await?;
@@ -1008,6 +1019,10 @@ async fn handle(
             "api/email-changes" => email_change::list(&call.host).await,
             "api/email-settings" => email_change::settings(&call.host, None).await,
             "api/degrade-cycles" => degrade_cycle::list_response(&call.host).await,
+            "api/logs" => {
+                let queue = host::load(&call.host).await?.0;
+                log_archive::list_response(&call.host, &queue).await
+            }
             "api/jobs" => {
                 let queue = host::load(&call.host).await?.0;
                 let blocked: Vec<_> = queue
@@ -1045,6 +1060,13 @@ async fn handle(
     }
     if call.request.path == "api/degrade-import" {
         return degrade_cycle::handle_import(&call.host, &call.payload).await;
+    }
+    if call.request.path == "api/log-detail" {
+        let queue = host::load(&call.host).await?.0;
+        return log_archive::detail_response(&call.host, &queue, &call.payload).await;
+    }
+    if call.request.path == "api/logs-clear" {
+        return log_archive::clear_response(&call.host, &call.payload).await;
     }
     if [
         "api/email-code",
@@ -1089,6 +1111,7 @@ async fn handle(
             serde_json::from_slice(&call.payload).map_err(|_| fault("插件开关参数无效"))?;
         let (mut queue, version) = host::load(&call.host).await?;
         queue.scheduling.update(&request);
+        let mut cancelled = Vec::new();
         if let Some(config) = request.automation {
             config.validate()?;
             queue.automation = config;
@@ -1096,6 +1119,7 @@ async fn handle(
             for job in &mut queue.jobs {
                 if job.automatic && !degrade_cycle::is_degrade_job(job) && job.status == "queued" {
                     job.finish("cancelled", "自动授权配置已更新，排队任务已取消");
+                    cancelled.push(job.clone());
                 }
             }
         }
@@ -1109,10 +1133,12 @@ async fn handle(
             for job in &mut queue.jobs {
                 if job.active() {
                     job.finish("cancelled", "插件已关闭，已停止队列");
+                    cancelled.push(job.clone());
                 }
             }
         }
         host::save(&call.host, &queue, version).await?;
+        log_archive::record_many(&call.host, &cancelled).await;
         if !queue.enabled {
             manager.worker.take();
             manager.imports.clear();
@@ -1366,6 +1392,7 @@ async fn handle(
             if request.request_id.is_none() {
                 email_change::cancel(manager, &call.host).await?;
             }
+            let mut cancelled = Vec::new();
             for job in &mut queue.jobs {
                 if job.active()
                     && request
@@ -1374,6 +1401,7 @@ async fn handle(
                         .is_none_or(|id| id == &job.request_id)
                 {
                     job.finish("cancelled", "已取消，不会重新提交授权回调");
+                    cancelled.push(job.clone());
                     manager.imports.remove(&job.request_id);
                     if manager
                         .worker
@@ -1384,6 +1412,9 @@ async fn handle(
                     }
                 }
             }
+            host::save(&call.host, &queue, version).await?;
+            log_archive::record_many(&call.host, &cancelled).await;
+            return Ok(json!({"jobs":queue.jobs}));
         }
         _ => return Err(fault("路由不存在")),
     }

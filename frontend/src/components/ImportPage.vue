@@ -20,7 +20,7 @@ import type { ImportRequest, Job, Options } from '../types'
 import JobLogs from './JobLogs.vue'
 const proxyAuth = ref<InstanceType<typeof ProxyAuthFields> | null>(null)
 const props = defineProps<{ enabled: boolean; jobs: Job[] }>()
-const emit = defineEmits<{ submitted: [] }>()
+const emit = defineEmits<{ submitted: []; openLogs: [] }>()
 const options = ref<Options>({ groups: [], proxies: [] }), ready = ref(false), loading = ref(false), busy = ref(false), error = ref(''), message = ref('')
 const email = ref(''), password = ref(''), secret = ref(''), name = ref(''), workspace = ref(''), proxyId = ref('')
 const transport = ref<'http' | 'prefer_websocket'>('prefer_websocket'), enabled = ref(true), saveLogin = ref(true), notes = ref(''), groupIds = ref<string[]>([])
@@ -331,7 +331,10 @@ onUnmounted(() => { password.value = ''; secret.value = ''; proxyAuth.value?.cle
     </ZCard>
 
     <ZCard v-if="completed.length" padding="none" class="import-card import-history" aria-labelledby="import-history-title">
-      <h3 id="import-history-title"><History :size="18" aria-hidden="true" />最近导入任务</h3>
+      <header class="import-row">
+        <h3 id="import-history-title"><History :size="18" aria-hidden="true" />最近导入任务</h3>
+        <ZButton size="small" variant="plain" @click="emit('openLogs')">查看全部日志</ZButton>
+      </header>
       <div class="import-scroll" tabindex="0" aria-label="已结束的导入任务">
         <article v-for="j in completed" :key="j.requestId" class="import-result">
           <span v-if="j.label">{{ j.label }}</span>
