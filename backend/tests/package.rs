@@ -15,14 +15,16 @@ fn host_versions() {
     assert_eq!(source.version.to_string(), env!("CARGO_PKG_VERSION"));
     for (version, accepted) in [
         ("3.69.0", false),
-        ("3.70.0-rc.3", false),
-        ("3.70.0-rc.4", true),
-        ("3.70.0", true),
-        ("3.70.1-rc.1", true),
-        ("3.70.1-rc.2", true),
-        ("3.70.1-rc.3", true),
+        ("3.70.0-rc.4", false),
+        ("3.70.0", false),
+        ("3.70.1-rc.4", false),
         ("3.70.1", false),
-        ("3.71.0", false),
+        ("3.71.0-rc.1", false),
+        ("3.71.0", true),
+        ("3.71.1-rc.1", false),
+        ("3.71.1", true),
+        ("3.72.0-rc.1", false),
+        ("3.72.0", false),
     ] {
         assert_eq!(
             source.engines.codex_proxy_rs.matches(&version.parse().unwrap()),
@@ -89,7 +91,7 @@ fn release_archive() {
     let mut files = read_files(&archive, "");
     let raw = files.remove("plugin.json").unwrap();
     let mut manifest = Manifest::from_json_slice(&raw).unwrap();
-    for version in ["3.70.0-rc.4", "3.70.0", "3.70.1-rc.2", "3.70.1-rc.3"] {
+    for version in ["3.71.0", "3.71.1"] {
         manifest.package_for(&version.parse().unwrap(), "linux", "x86_64").unwrap();
     }
     let package = manifest.package.take().unwrap();
@@ -122,7 +124,7 @@ fn release_archive() {
     let result = json!({
         "pluginId":id, "version":manifest.version, "bytes":archive.len(), "sha256":sha,
         "fileDigestsVerified":files.len(), "sdkRevision":std::env::var("SDK_REVISION").unwrap(),
-        "hostVersionsChecked":["3.70.0-rc.4","3.70.0","3.70.1-rc.2","3.70.1-rc.3"],
+        "hostVersionsChecked":["3.71.0","3.71.1"],
         "protocolSourceRevision":"db8251817fd1baefc83c14c851135fb6078bc001"
     });
     let report = serde_json::to_string_pretty(&result).unwrap();

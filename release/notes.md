@@ -1,3 +1,10 @@
+# v0.14.59
+
+适配 `codex-proxy-rs v3.71.0`（RPC v9）。Linux x86_64，glibc 2.28+。
+
+- 更新 `gateway-plugin-sdk` 至 `v3.71.0`（`8f13e01dc723aa819475e921c8bc2655e00089af`）。
+- 更新宿主版本范围 `engines.codex-proxy-rs` 为 `>=3.71.0, <3.72.0`，并同步修正 `backend/tests/package.rs` 兼容性测试。
+
 # v0.14.57
 
 新增全局持久「运行日志」总视图并优化降智闭环复检与记录展示。Linux x86_64，glibc 2.28+。
