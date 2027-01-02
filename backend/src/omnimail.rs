@@ -231,7 +231,7 @@ async fn run(manager: &Arc<Mutex<Manager>>, input: Value) -> Result<Value, Plugi
             "未能确认 OmniMail 会话已撤销，请在设备管理中核对并撤销本次登录",
         )),
         Some("icloud_missing") => Err(fault(
-            "OmniMail 中未找到已配置应用专用密码的 iCloud 账号，请先在 OmniMail 中连接",
+            "OmniMail 中未找到可用的 iCloud 账号（Cookie 或应用专用密码），请先在 OmniMail 中连接",
         )),
         Some("timeout") => Err(timed_out()),
         Some("network") => Err(fault("无法连接 OmniMail，请检查域名和网络")),

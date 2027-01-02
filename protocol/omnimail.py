@@ -29,7 +29,8 @@ def base_email(address):
 
 def extract_email(raw):
     _, addr = parseaddr(str(raw or ""))
-    return addr.strip().lower()
+    addr = addr.strip().lower()
+    return addr if "@" in addr else ""
 
 
 def parse_iso_seconds(value):
@@ -47,10 +48,23 @@ def parse_iso_seconds(value):
     return int(dt.timestamp())
 
 
-def is_openai_verification(sender_addr, text):
+def is_openai_sender(raw_from, *, allow_display=False):
+    sender = extract_email(raw_from)
+    if re.fullmatch(r"[^@\s]+@(?:[a-z0-9-]+\.)*openai\.com", sender):
+        return True
+    # Apple Hide My Email rewrites sender addresses to `<local>_at_..._openai_com_<hash>@icloud.com`.
+    if is_icloud_email(sender) and re.search(r"_at_(?:[a-z0-9-]+_)*openai_com_", sender):
+        return True
+    if allow_display and not sender:
+        display = str(raw_from or "").strip().lower()
+        return display in ("chatgpt", "openai") or "openai.com" in display
+    return False
+
+
+def is_openai_verification(sender_raw, text, *, allow_display=False):
     return (
-        bool(re.fullmatch(r"[^@\s]+@(?:[a-z0-9-]+\.)*openai\.com", sender_addr))
-        and bool(re.search(r"\b(?:code|verify|verification)\b|验证码|驗證碼", text, re.I))
+        is_openai_sender(sender_raw, allow_display=allow_display)
+        and bool(re.search(r"\b(?:code|verify|verification)\b|验证码|驗證碼|登录代码|登入代碼", text, re.I))
     )
 
 
@@ -174,30 +188,36 @@ def password_domains(params):
             except (RequestError, OSError, http.client.HTTPException, ValueError, RecursionError):
                 raise RequestError("session") from None
 
-def icloud_code_from_folder(params, token, account_id, address, since, folder):
-    query_params = {"accountId": account_id, "alias": address, "limit": 20, "days": 1}
-    if folder == "junk":
-        query_params["folder"] = "junk"
+def icloud_code_from_folder(params, token, account_id, address, since, folder, *, use_web=False):
+    if use_web:
+        query_params = {"accountId": account_id, "limit": 20, "days": 1}
+    else:
+        query_params = {"accountId": account_id, "alias": address, "limit": 20, "days": 1}
+        if folder == "junk":
+            query_params["folder"] = "junk"
     data = request(params, "/api/icloud/inbox?" + urlencode(query_params), token=token)
     rows = data.get("messages")
     if not isinstance(rows, list):
         return ""
+    is_web = use_web or data.get("method") == "web"
     uid_validity = data.get("uidValidity") if folder == "junk" else None
     now_sec = int(time.time()) + 30
+    web_codes = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
-        sender = extract_email(row.get("from"))
         to_raw = str(row.get("to") or "").lower()
         msg_sec = parse_iso_seconds(row.get("date"))
-        if address not in to_raw or msg_sec is None or not since <= msg_sec <= now_sec:
+        if msg_sec is None or not since <= msg_sec <= now_sec:
+            continue
+        if not is_web and address not in to_raw:
             continue
         text = str(row.get("subject", "")) + " " + str(row.get("preview", ""))
-        if not is_openai_verification(sender, text):
+        if not is_openai_verification(row.get("from"), text, allow_display=is_web):
             continue
         codes = find_codes(text)
         uid = str(row.get("id", ""))
-        if not codes and re.fullmatch(r"[1-9][0-9]{0,9}", uid):
+        if not is_web and not codes and re.fullmatch(r"[1-9][0-9]{0,9}", uid):
             detail_params = {"accountId": account_id}
             if folder == "junk":
                 if type(uid_validity) is not int or uid_validity < 1:
@@ -207,8 +227,12 @@ def icloud_code_from_folder(params, token, account_id, address, since, folder):
             detail = request(params, f"/api/icloud/inbox/{uid}?" + urlencode(detail_params), token=token).get("message")
             if isinstance(detail, dict) and address in str(detail.get("to") or "").lower():
                 codes.update(find_codes(detail.get("body") or detail.get("text") or ""))
-        if len(codes) == 1:
+        if is_web:
+            web_codes.update(codes)
+        elif len(codes) == 1:
             return codes.pop()
+    if is_web and len(web_codes) == 1:
+        return web_codes.pop()
     return ""
 
 
@@ -223,20 +247,24 @@ def icloud_code(params, token):
     eligible = [
         a for a in raw_accounts
         if isinstance(a, dict)
-        and a.get("hasAppPassword") is True
+        and (a.get("hasAppPassword") is True or a.get("hasCookies") is True)
         and a.get("status") == "active"
         and isinstance(a.get("id"), str)
         and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", a["id"])
     ]
     if not eligible:
         raise RequestError("icloud_missing")
+    # Prefer accounts with IMAP app password over Cookie-only Web digest.
+    eligible.sort(key=lambda a: 0 if a.get("hasAppPassword") is True else 1)
     matched = [
-        a["id"] for a in eligible
+        a for a in eligible
         if base_email(a.get("icloudEmail", "")) == target_base
         or base_email(a.get("realEmail", "")) == target_base
     ]
     if not matched:
         for account in eligible:
+            if account.get("hasCookies") is not True:
+                continue
             try:
                 aliases_resp = request(
                     params,
@@ -250,16 +278,30 @@ def icloud_code(params, token):
                 isinstance(item, dict) and str(item.get("email") or "").strip().lower() == address
                 for item in aliases
             ):
-                matched.append(account["id"])
+                matched.append(account)
                 break
     if not matched and len(eligible) == 1:
-        matched = [eligible[0]["id"]]
-    for account_id in matched:
-        for folder in ("inbox", "junk"):
+        matched = [eligible[0]]
+    for account in matched:
+        account_id = account["id"]
+        if account.get("hasAppPassword") is True:
+            for folder in ("inbox", "junk"):
+                try:
+                    code = icloud_code_from_folder(params, token, account_id, address, since, folder)
+                except RequestError as err:
+                    status = err.result.get("status")
+                    if folder == "junk" and status in (400, 404, 409):
+                        continue
+                    if account.get("hasCookies") is True and status in (400, 502):
+                        break
+                    raise
+                if code:
+                    return {"code": code}
+        if account.get("hasCookies") is True:
             try:
-                code = icloud_code_from_folder(params, token, account_id, address, since, folder)
+                code = icloud_code_from_folder(params, token, account_id, address, since, "inbox", use_web=True)
             except RequestError as err:
-                if folder == "junk" and err.result.get("status") in (400, 404, 409):
+                if err.result.get("status") in (400, 404):
                     continue
                 raise
             if code:

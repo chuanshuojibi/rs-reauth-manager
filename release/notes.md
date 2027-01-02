@@ -1,3 +1,11 @@
+# v0.14.62
+
+打通 OmniMail 仅配置 iCloud Cookie 时的 Web 摘要验证码读取，支持 Apple 隐藏邮箱发件人改写与中文「登录代码」主题。Linux x86_64，glibc 2.28+。
+
+- **支持仅 Cookie 的 iCloud Web 摘要模式**：`protocol/omnimail.py` 在账号仅配置 `hasCookies`（无应用专用密码）时自动不带 `alias` 调用 `/api/icloud/inbox`（`method: "web"`），优先使用 IMAP 账号；若近期多封匹配邮件出现多个不同 6 位码则返回空值避免误填。
+- **兼容隐藏邮箱改写与中文主题**：识别 Apple 隐藏邮箱改写的 OpenAI 发件人（`*_at_*openai_com_*@icloud.com`）、Web 摘要显示名 `ChatGPT` / `OpenAI` 以及 `登录代码` / `登入代碼` 关键词；`extract_email` 严格校验 `@`。
+- **双配置回退与提示文案**：同时配置应用专用密码和 Cookie 且 IMAP 查询返回 HTTP 400/502 时自动回退到 Web 摘要读取；更新 `icloud_missing` 提示同时说明 Cookie 与应用专用密码。
+
 # v0.14.61
 
 接入 OmniMail 内置 iCloud IMAP 验证码读取（复用现有授权会话，无需在插件托管 Apple 凭据），并修复参数配置页空 API 地址保存问题。Linux x86_64，glibc 2.28+。

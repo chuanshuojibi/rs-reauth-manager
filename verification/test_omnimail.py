@@ -137,3 +137,54 @@ class OmniMailTests(unittest.TestCase):
             self.assertEqual(omnimail.run(params | {"revoke": True}), {"ok": True})
             self.assertEqual([c.args[1] for c in send.call_args_list],
                              ["/api/auth/token", "/api/domains", "/api/auth/token/refresh", "/api/auth/token/revoke"])
+
+    def test_icloud_cookie_web_summary_and_hide_my_email_sender(self):
+        params = self.params | {"accessToken": self.token, "mailbox": "alias.test@icloud.com", "since": 1000000}
+        account = {"id": "ic_1", "status": "active", "hasCookies": True, "hasAppPassword": False, "icloudEmail": "owner@icloud.com"}
+        msg = {
+            "id": "t_1",
+            "from": "ChatGPT",
+            "to": "",
+            "subject": "你的临时 ChatGPT 登录代码",
+            "preview": "输入此临时验证码以继续： 930815 如果你无意登录 ChatGPT，请重置密码。",
+            "date": "1970-01-01T00:16:41.000Z",
+        }
+        with patch.object(omnimail.time, "time", return_value=1002), patch.object(omnimail, "request") as get:
+            get.side_effect = [
+                {"accounts": [account]},
+                {"aliases": [{"email": "alias.test@icloud.com"}]},
+                {"messages": [msg], "method": "web"},
+            ]
+            self.assertEqual(omnimail.run(params), {"code": "930815"})
+            self.assertEqual(
+                get.call_args_list[2].args[1],
+                "/api/icloud/inbox?accountId=ic_1&limit=20&days=1",
+            )
+            # Conflicting codes across recent Web summaries must return empty.
+            get.side_effect = [
+                {"accounts": [account]},
+                {"aliases": [{"email": "alias.test@icloud.com"}]},
+                {"messages": [msg, msg | {"id": "t_2", "preview": "输入此临时验证码以继续： 112233"}], "method": "web"},
+            ]
+            self.assertEqual(omnimail.run(params), {"code": ""})
+
+        # Hide My Email rewritten sender on IMAP + Chinese subject.
+        self.assertTrue(
+            omnimail.is_openai_verification(
+                "ChatGPT <noreply_at_tm_openai_com_abc123@icloud.com>",
+                "你的临时 ChatGPT 登录代码 930815",
+            )
+        )
+        self.assertFalse(
+            omnimail.is_openai_verification("ChatGPT", "你的临时 ChatGPT 登录代码 930815")
+        )
+        # Dual-configured account falls back from IMAP 400 to Web summary.
+        dual = account | {"hasAppPassword": True}
+        with patch.object(omnimail.time, "time", return_value=1002), patch.object(omnimail, "request") as get:
+            get.side_effect = [
+                {"accounts": [dual]},
+                {"aliases": [{"email": "alias.test@icloud.com"}]},
+                omnimail.RequestError("http", status=400),
+                {"messages": [msg], "method": "web"},
+            ]
+            self.assertEqual(omnimail.run(params), {"code": "930815"})
