@@ -448,6 +448,96 @@ async fn detail(host: &HostClient, id: &str) -> Result<Value, PluginFault> {
     a["_proxyBinding"] = proxies::binding(host, &a).await?;
     Ok(a)
 }
+async fn load_quota_subscriptions(
+    host: &HostClient,
+) -> std::collections::BTreeMap<String, Value> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut offset: usize = 0;
+    let mut snapshot_at: Option<i64> = None;
+    for _ in 0..50u8 {
+        let path = match snapshot_at {
+            Some(at) => format!(
+                "/api/admin/plugins/personal.quota-manager/management/api/ops/accounts?offset={offset}&at={at}"
+            ),
+            None => format!(
+                "/api/admin/plugins/personal.quota-manager/management/api/ops/accounts?offset={offset}"
+            ),
+        };
+        let Ok(data) = admin(host, "GET", &path, None).await else {
+            break;
+        };
+        if snapshot_at.is_none() {
+            snapshot_at = data["at"].as_i64();
+        }
+        let Some(items) = data["items"].as_array() else {
+            break;
+        };
+        if items.is_empty() {
+            break;
+        }
+        for item in items {
+            let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let sub = &item["subscription"];
+            let expires_at = sub["expiresAt"]
+                .as_i64()
+                .or_else(|| item["expires"].as_i64());
+            let grace_ends_at = sub["graceEndsAt"].as_i64();
+            let is_delinquent = sub["isDelinquent"].as_bool();
+            let will_renew = sub["willRenew"].as_bool();
+            let observed_at = sub["observedAt"].as_i64();
+            if expires_at.is_none()
+                && grace_ends_at.is_none()
+                && is_delinquent.is_none()
+                && observed_at.is_none()
+            {
+                continue;
+            }
+            let mut info = serde_json::Map::new();
+            if let Some(v) = expires_at {
+                info.insert("expiresAt".into(), json!(v));
+            }
+            if let Some(v) = grace_ends_at {
+                info.insert("graceEndsAt".into(), json!(v));
+            }
+            if let Some(v) = is_delinquent {
+                info.insert("isDelinquent".into(), json!(v));
+            }
+            if let Some(v) = will_renew {
+                info.insert("willRenew".into(), json!(v));
+            }
+            if let Some(v) = observed_at {
+                info.insert("observedAt".into(), json!(v));
+            }
+            map.insert(id.to_owned(), Value::Object(info));
+        }
+        offset = offset.saturating_add(items.len());
+        if data["total"]
+            .as_u64()
+            .is_some_and(|total| offset as u64 >= total)
+        {
+            break;
+        }
+    }
+    map
+}
+async fn rows_with_subscriptions(host: &HostClient) -> Result<Value, PluginFault> {
+    let mut data = rows(host).await?;
+    let subs = load_quota_subscriptions(host).await;
+    if !subs.is_empty()
+        && let Some(accounts) = data["accounts"].as_array_mut()
+    {
+        for account in accounts {
+            if let Some(id) = account["id"].as_str()
+                && let Some(sub) = subs.get(id)
+            {
+                account["subscription"] = sub.clone();
+            }
+        }
+    }
+    Ok(data)
+}
 async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
     let mut rows = vec![];
     for page in 1..=100u16 {
@@ -1104,7 +1194,7 @@ async fn handle(
             return Err(fault("查询不能包含正文"));
         }
         return match call.request.path.as_str() {
-            "api/accounts" => rows(&call.host).await,
+            "api/accounts" => rows_with_subscriptions(&call.host).await,
             "api/options" => importing::options(&call.host).await,
             "api/email-changes" => email_change::list(&call.host).await,
             "api/email-settings" => email_change::settings(&call.host, None).await,

@@ -23,7 +23,7 @@ import { ZSelect } from '@codex-proxy/ui/select'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import { ZTable, type TableColumn } from '@codex-proxy/ui/table'
 import { ZTag } from '@codex-proxy/ui/tag'
-import { ageInfo, displayTime, expiryInfo, isActive, jobTone, planLabel, planType, progress, resultMessage, statusText, statusTone } from './format'
+import { ageInfo, displayTime, expiryInfo, isActive, jobTone, planLabel, planType, progress, resultMessage, statusText, statusTone, subInfo } from './format'
 import { useReauthManager } from './useReauthManager'
 import { api } from './api'
 import type { Account } from './types'
@@ -94,7 +94,7 @@ async function submitReauthEmailCode() {
   }
 }
 const statusOptions = [{ value: 'all', label: '全部状态' }, { value: 'error', label: '账号异常' }, { value: 'ready', label: '可重新授权' }, { value: 'active', label: '处理中' }, { value: 'failed', label: '本次未完成' }, { value: 'success', label: '本次成功' }, { value: 'invalid', label: '备注待检查' }, { value: 'disabled', label: '已停用' }]
-const sortOptions = [{ value: 'default', label: '默认顺序' }, { value: 'oldest', label: '授权最久优先' }, { value: 'newest', label: '授权最新优先' }]
+const sortOptions = [{ value: 'default', label: '默认顺序' }, { value: 'oldest', label: '授权最久优先' }, { value: 'newest', label: '授权最新优先' }, { value: 'sub_soon', label: '订阅到期最近优先' }]
 const baseColumns: TableColumn<Account>[] = [{ key: 'select', label: '', width: 48 }, { key: 'identity', label: '账号', kind: 'identity', minWidth: 300 }, { key: 'status', label: '账号状态', width: 120 }, { key: 'credentials', label: '授权条件', minWidth: 240 }, { key: 'result', label: '最近操作', minWidth: 230 }, { key: 'actions', label: '操作', kind: 'actions', width: 428 }]
 const compactColumns = baseColumns.filter(column => ['select', 'identity', 'actions'].includes(column.key))
 const failedStates = ['failed', 'review', 'interrupted']
@@ -186,7 +186,7 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
                 <small v-if="blockedAccountIds.has(row.id)" class="danger">自动授权已停止，请核对后手动重新授权</small>
                 <div v-if="!compact" class="identity-meta"><ZTag :type="planType(row.planType)" size="small">{{ planLabel(row.planType || 'unknown') }}</ZTag><template v-if="row.groups.length"><ZTag v-for="g in row.groups" :key="g.id" size="small" :title="g.name">{{ g.name }}</ZTag></template><span v-else class="muted">未分组</span></div>
                 <div v-if="compact" class="mobile-details">
-                  <span class="mobile-line"><ZTag :type="statusTone(row)" size="small">{{ statusText(row) }}</ZTag><ZTag :type="row.notesValid ? 'success' : 'danger'" size="small">{{ row.notesValid ? '资料齐全' : '备注待检查' }}</ZTag><span class="auth-age" :title="ageInfo(row.addedAt, row.updatedAt).title">授权 {{ ageInfo(row.addedAt, row.updatedAt).text }}<template v-if="ageInfo(row.addedAt, row.updatedAt).date"> · {{ ageInfo(row.addedAt, row.updatedAt).date }}</template></span></span>
+                  <span class="mobile-line"><ZTag :type="statusTone(row)" size="small">{{ statusText(row) }}</ZTag><ZTag :type="row.notesValid ? 'success' : 'danger'" size="small">{{ row.notesValid ? '资料齐全' : '备注待检查' }}</ZTag><span class="auth-age" :title="ageInfo(row.addedAt, row.updatedAt).title">授权 {{ ageInfo(row.addedAt, row.updatedAt).text }}<template v-if="ageInfo(row.addedAt, row.updatedAt).date"> · {{ ageInfo(row.addedAt, row.updatedAt).date }}</template></span><span v-if="subInfo(row.subscription)" class="expiry" :class="`expiry-${subInfo(row.subscription)!.tone}`" :title="subInfo(row.subscription)!.title">{{ subInfo(row.subscription)!.text }}</span></span>
                   <span class="mono">{{ proxyText(row) }}</span>
                   <span :class="{ success: resultOf(row)?.status === 'success', danger: failedStates.includes(resultOf(row)?.status || '') }"><span>{{ progress(resultOf(row)) }}</span><span v-if="resultOf(row)?.message"> · {{ resultMessage(resultOf(row)) }}</span></span>
                   <ZButton v-if="resultOf(row)" size="small" @click="logRequestId = resultOf(row)!.requestId">查看日志</ZButton>
@@ -199,6 +199,7 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
             <div class="cred">
               <span class="cred-line"><ZTag :type="row.notesValid ? 'success' : 'danger'" size="small">{{ row.notesValid ? '资料齐全' : '备注待检查' }}</ZTag><span class="expiry" :class="`expiry-${expiryInfo(row.accessTokenExpiresAt).tone}`" :title="expiryInfo(row.accessTokenExpiresAt).title">令牌 {{ expiryInfo(row.accessTokenExpiresAt).text }}</span></span>
               <span class="auth-age" :title="ageInfo(row.addedAt, row.updatedAt).title">授权 {{ ageInfo(row.addedAt, row.updatedAt).text }}<template v-if="ageInfo(row.addedAt, row.updatedAt).date"> · {{ ageInfo(row.addedAt, row.updatedAt).date }}</template></span>
+              <span v-if="subInfo(row.subscription)" class="expiry" :class="`expiry-${subInfo(row.subscription)!.tone}`" :title="subInfo(row.subscription)!.title">{{ subInfo(row.subscription)!.text }}</span>
               <span class="proxy" :title="proxyText(row)">{{ proxyText(row) }}</span>
             </div>
           </template>

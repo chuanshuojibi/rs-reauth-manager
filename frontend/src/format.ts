@@ -68,3 +68,36 @@ export function ageInfo(addedAt?: string | null, updatedAt?: string | null, now 
   }
   return { text, date, title: parts.join('\n'), ms: at }
 }
+function shortDate(ms: number) {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+export function subInfo(sub?: Account['subscription'], now = Date.now()): { text: string; tone: Tone; title: string } | null {
+  if (!sub) return null
+  const tips: string[] = []
+  if (sub.graceEndsAt) tips.push(`宽限截止：${displayTime(sub.graceEndsAt)}`)
+  if (sub.expiresAt) tips.push(`本期结束：${displayTime(sub.expiresAt)}`)
+  if (sub.isDelinquent === true) tips.push('状态：付款逾期')
+  if (sub.willRenew === false) tips.push('自动续费：已关闭')
+  else if (sub.willRenew === true) tips.push('自动续费：已开启')
+  if (sub.observedAt) tips.push(`查询于（重置插件）：${displayTime(sub.observedAt)}`)
+  const title = tips.join('\n')
+  const target = sub.graceEndsAt ?? sub.expiresAt ?? null
+  if (!target) {
+    return sub.isDelinquent === true ? { text: '订阅付款逾期', tone: 'danger', title } : null
+  }
+  const label = sub.graceEndsAt ? '宽限' : '订阅'
+  const left = target - now
+  const days = Math.floor(Math.abs(left) / 86400000)
+  const rel = left <= 0
+    ? (sub.graceEndsAt ? '已过宽限' : '已到期')
+    : days < 1
+      ? `${Math.max(1, Math.floor(left / 3600000))} 小时后`
+      : `${days} 天后`
+  const tone: Tone = sub.isDelinquent === true || left <= 0
+    ? 'danger'
+    : sub.graceEndsAt || left < 3 * 86400000
+      ? 'warning'
+      : 'default'
+  return { text: `${label} ${shortDate(target)}（${rel}）`, tone, title }
+}

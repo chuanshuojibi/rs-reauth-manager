@@ -243,6 +243,25 @@ async function callback(meta, payload) {
     else if (url.pathname === '/api/admin/plugins/personal.modeltrace-health/management/api/dispatch') {
       assert.equal(meta.params.method, 'POST'); dataReply = { ok: true }
     }
+    else if (url.pathname === '/api/admin/plugins/personal.quota-manager/management/api/ops/accounts') {
+      assert.equal(meta.params.method, 'GET')
+      dataReply = {
+        at: 1798800000000,
+        total: 1,
+        items: [{
+          id: 'good',
+          expires: 1799900000000,
+          subscription: {
+            expiresAt: 1799900000000,
+            graceEndsAt: 1800000000000,
+            isDelinquent: true,
+            willRenew: false,
+            observedAt: 1798799000000,
+            upstream: { secret: 'must-not-leak' },
+          },
+        }],
+      }
+    }
     else if (url.pathname === '/api/admin/accounts/oauth/complete') {
       assert.equal(meta.params.method, 'POST'); assert.deepEqual(Object.keys(data).sort(), ['callbackUrl', 'flowId', 'provider']); completes.push(structuredClone(data)); const a = accounts.find(a => `flow_${a.id}` === data.flowId)
       assert.ok(a); a.status = 'normal'; a.accessTokenExpiresAt = '2026-10-24T00:00:00Z'; dataReply = { accountId: a.id }; status = 201
@@ -328,6 +347,8 @@ try {
   assert.equal(listing.value.accounts.find(a => a.id === 'bad_notes').notesValid, false); check('Notes must match original account email')
   assert.equal(listing.value.accounts.find(a => a.id === 'good').addedAt, '2026-10-01T00:00:00Z')
   assert.equal(listing.value.accounts.find(a => a.id === 'good').updatedAt, '2026-10-20T00:00:00Z')
+  assert.deepEqual(listing.value.accounts.find(a => a.id === 'good').subscription, { expiresAt: 1799900000000, graceEndsAt: 1800000000000, isDelinquent: true, willRenew: false, observedAt: 1798799000000 })
+  assert.ok(!JSON.stringify(listing.value).includes('must-not-leak'))
   assert.deepEqual(listing.value.accounts.find(a => a.id === 'good').groups, [{ id: 'g1', name: 'Team' }, { id: 'g2', name: 'Shared Group' }]); assert.deepEqual(listing.value.accounts.find(a => a.id === 'free').groups, []); check('RS group names and multiple memberships are returned without leaking unrelated fields')
   assert.equal((await submit(['good', 'good'])).status, 400); assert.equal((await submit(['../escape'])).status, 400); assert.equal((await submit([])).status, 400); check('Reject duplicate, malformed and empty selections')
   const requestId = randomUUID(); await submit(['good'], requestId); await submit(['good'], requestId); assert.equal(records.get('queue').value.jobs.length, 1); assert.equal(starts.length, 0); check('Submission is idempotent and GET/submission never starts a login')

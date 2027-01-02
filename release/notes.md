@@ -1,3 +1,10 @@
+# v0.14.67
+
+复用「周限与重置卡（`personal.quota-manager`）」已查询缓存的订阅信息，在「账号重新授权」首页直接展示订阅到期/宽限截止时间。Linux x86_64，glibc 2.28+。
+
+- **跨插件复用订阅缓存**：`api/accounts` 读取 `GET /api/admin/plugins/personal.quota-manager/management/api/ops/accounts` 分页缓存，只提取 `expiresAt`、`graceEndsAt`、`isDelinquent`、`willRenew`、`observedAt`（不涉及 `upstream` 或任何凭据；未安装或无缓存时静默忽略）。
+- **首页展示与排序**：「授权条件」列和移动端视图在有缓存时显示 `宽限 YYYY-MM-DD（X 天后）` 或 `订阅 YYYY-MM-DD（X 天后）`，悬停展示完整明细和查询时间；排序下拉新增 `订阅到期最近优先`。
+
 # v0.14.66
 
 「账号重新授权」首页新增授权时间（几天前 + 日期）与按时间顺序排序。Linux x86_64，glibc 2.28+。

@@ -8,7 +8,7 @@ import type { Account, Job } from './types'
 export function useReauthManager() {
   const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), selected = ref<string[]>([])
   const blockedAccountIds = ref(new Set<string>())
-  const loading = ref(false), busy = ref(false), error = ref(''), search = ref(''), plan = ref('all'), filter = ref('all'), sort = ref<'default' | 'oldest' | 'newest'>('default'), page = ref(1), pageSize = ref(20)
+  const loading = ref(false), busy = ref(false), error = ref(''), search = ref(''), plan = ref('all'), filter = ref('all'), sort = ref<'default' | 'oldest' | 'newest' | 'sub_soon'>('default'), page = ref(1), pageSize = ref(20)
   const enabled = ref(false), loaded = ref(false)
   const group = ref('all')
   const showLogout = ref(false), logoutTargets = ref<Account[]>([])
@@ -96,6 +96,17 @@ export function useReauthManager() {
       return filter.value === 'all' || filter.value === 'error' && needsReauth(a) || filter.value === 'ready' && ready(a) || filter.value === 'active' && isActive(job) || filter.value === 'failed' && isUnfinished(batchJob) || filter.value === 'success' && batchJob?.status === 'success' || filter.value === 'invalid' && !a.notesValid || filter.value === 'disabled' && !a.enabled
     })
     if (sort.value === 'default') return matched
+    if (sort.value === 'sub_soon') {
+      return [...matched].sort((a, b) => {
+        const ta = a.subscription?.graceEndsAt ?? a.subscription?.expiresAt ?? NaN
+        const tb = b.subscription?.graceEndsAt ?? b.subscription?.expiresAt ?? NaN
+        const va = Number.isFinite(ta), vb = Number.isFinite(tb)
+        if (!va && !vb) return 0
+        if (!va) return 1
+        if (!vb) return -1
+        return ta - tb
+      })
+    }
     const dir = sort.value === 'oldest' ? 1 : -1
     return [...matched].sort((a, b) => {
       const ta = a.addedAt ? new Date(a.addedAt).getTime() : NaN
