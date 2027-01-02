@@ -12,7 +12,7 @@ export function installPreview() {
   let enabled = true
   const emailChanges: EmailChangeRecord[] = []
   const emailCredentials = new Map<string, string>()
-  let emailSuffix = '', omniMailHost = '', omniMailTimeoutSeconds = 5, targetMode: 'suffix' | 'icloud' | undefined = undefined
+  let emailSuffix = '', omniMailHost = '', omniMailTimeoutSeconds = 5, targetMode: 'suffix' | 'icloud' | undefined = undefined, autoSubmitCode: boolean | undefined = undefined
   let automation = defaultAutomation()
   let emailCodePolicy = 'wait'
   const scheduling = schedulingPolicy()
@@ -31,7 +31,8 @@ export function installPreview() {
       if (input.method === 'POST' && body.omniMailHost !== undefined) omniMailHost = body.omniMailHost
       if (input.method === 'POST' && body.omniMailTimeoutSeconds !== undefined) omniMailTimeoutSeconds = body.omniMailTimeoutSeconds
       if (input.method === 'POST' && body.targetMode !== undefined) targetMode = body.targetMode === 'icloud' ? 'icloud' : undefined
-      return encode({ emailSuffix, omniMailHost, omniMailTimeoutSeconds, ...(targetMode ? { targetMode } : {}) })
+      if (input.method === 'POST' && body.autoSubmitCode !== undefined) autoSubmitCode = body.autoSubmitCode === false ? false : undefined
+      return encode({ emailSuffix, omniMailHost, omniMailTimeoutSeconds, ...(targetMode ? { targetMode } : {}), ...(autoSubmitCode === false ? { autoSubmitCode: false } : {}) })
     }
     if (input.path === 'api/omnimail-session') {
       if (body.action === 'createIcloudAlias') return encode({ email: `preview-${Math.random().toString(36).slice(2, 6)}@icloud.com` })

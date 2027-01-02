@@ -1232,6 +1232,9 @@ try {
   assert.equal((await request('email-settings', { emailSuffix: 'bb.com', targetMode: 'icloud' })).value.targetMode, 'icloud')
   assert.equal((await request('email-settings', { emailSuffix: 'bb.com' })).value.targetMode, 'icloud')
   assert.equal((await request('email-settings', { emailSuffix: 'bb.com', targetMode: 'suffix' })).value.targetMode, undefined)
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', autoSubmitCode: false })).value.autoSubmitCode, false)
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com' })).value.autoSubmitCode, false)
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', autoSubmitCode: true })).value.autoSubmitCode, undefined)
   check('Auto-login after bound email change automatically imports with the new email and syncs OmniMail host on authorization')
   check('Account dialog enforces the configured target and exact original proxy or direct route, with confirmation-time checks')
   const platformEmail = { ...emailBody('email_platform'), proxyUrl: '', outboundProxyId: 'proxy_default' }

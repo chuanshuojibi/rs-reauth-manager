@@ -582,36 +582,56 @@ impl Manager {
         self.recovered = true;
         Ok(())
     }
+    async fn maybe_auto_import(
+        &mut self,
+        host: &HostClient,
+        auto_import_id: Option<String>,
+    ) -> Result<bool, PluginFault> {
+        let Some(change_id) = auto_import_id else {
+            return Ok(false);
+        };
+        let (queue, version) = host::load(host).await?;
+        if !queue.enabled {
+            let _ = email_change::append_log(
+                host,
+                &change_id,
+                "换绑成功，但插件已关闭，未自动登录",
+            )
+            .await;
+            return Ok(false);
+        }
+        let payload = serde_json::to_vec(&json!({
+            "requestId": uuid::Uuid::new_v4().to_string(),
+            "changeRequestId": change_id,
+        }))
+        .map_err(|_| fault("自动登录请求编码失败"))?;
+        let note = if self.worker.is_some() || queue.jobs.iter().any(Job::active) {
+            "换绑成功，当前有其他任务执行中，请完成后手动点击「确认导入并同步配置」".to_owned()
+        } else {
+            match importing::submit(self, host, &payload, queue, version).await {
+                Ok(_) => "已自动发起新邮箱登录并同步原账号配置".to_owned(),
+                Err(e) => format!(
+                    "换绑成功，但自动登录未启动：{}，请手动点击「确认导入并同步配置」",
+                    e.message
+                ),
+            }
+        };
+        let _ = email_change::append_log(host, &change_id, &note).await;
+        Ok(true)
+    }
     async fn tick(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         self.recover(host).await?;
         let auto_import_id = email_change::tick(self, host, true).await?;
         if self.email_change.is_some() {
             return Ok(());
         }
+        if self.maybe_auto_import(host, auto_import_id).await? {
+            return Ok(());
+        }
         let (mut queue, mut version) = host::load(host).await?;
         self.imports
             .retain(|id, _| queue.jobs.iter().any(|j| j.request_id == *id && j.active()));
         if !queue.enabled {
-            return Ok(());
-        }
-        if let Some(change_id) = auto_import_id {
-            let payload = serde_json::to_vec(&json!({
-                "requestId": uuid::Uuid::new_v4().to_string(),
-                "changeRequestId": change_id,
-            }))
-            .map_err(|_| fault("自动登录请求编码失败"))?;
-            let note = if self.worker.is_some() || queue.jobs.iter().any(Job::active) {
-                "换绑成功，当前有其他任务执行中，请完成后手动点击「确认导入并同步配置」".to_owned()
-            } else {
-                match importing::submit(self, host, &payload, queue, version).await {
-                    Ok(_) => "已自动发起新邮箱登录并同步原账号配置".to_owned(),
-                    Err(e) => format!(
-                        "换绑成功，但自动登录未启动：{}，请手动点击「确认导入并同步配置」",
-                        e.message
-                    ),
-                }
-            };
-            let _ = email_change::append_log(host, &change_id, &note).await;
             return Ok(());
         }
         if self.worker.is_none() {
@@ -1096,8 +1116,11 @@ async fn handle(
     ]
     .contains(&call.request.path.as_str())
     {
-        email_change::tick(manager, &call.host, false).await?;
-        return email_change::action(manager, &call.host, &call.request.path, &call.payload).await;
+        let auto_import_id = email_change::tick(manager, &call.host, false).await?;
+        let response =
+            email_change::action(manager, &call.host, &call.request.path, &call.payload).await;
+        let _ = manager.maybe_auto_import(&call.host, auto_import_id).await;
+        return response;
     }
     if manager.email_change.is_some()
         && [

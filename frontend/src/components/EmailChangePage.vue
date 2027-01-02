@@ -25,6 +25,8 @@ const emit = defineEmits<{ submitted: [] }>()
 const omniMailHost = ref('')
 const authorizedMailSite = ref('')
 const autoImportAfterChange = ref(false)
+const autoSubmitCode = ref(true)
+const autoSubmittedFor = ref('')
 const configPanel = ref<HTMLElement | null>(null)
 const email = ref(props.sourceAccount?.email || ''), password = ref(''), secret = ref(''), newEmail = ref(''), proxy = ref(''), code = ref('')
 const proxies = ref<ImportProxy[]>([]), proxyMode = ref(''), optionsLoaded = ref(false)
@@ -115,7 +117,13 @@ watch(() => waiting.value && props.enabled ? active.value?.requestId : undefined
       if (stopped()) return
       if (result) {
         code.value = result
-        mailStatus.value = '已自动填入验证码，请核对新邮箱后确认换绑'
+        if (autoSubmitCode.value && autoSubmittedFor.value !== requestId) {
+          autoSubmittedFor.value = requestId
+          mailStatus.value = `已自动获取验证码 ${result}，正在自动确认换绑…`
+          void confirmCode()
+        } else {
+          mailStatus.value = '已自动填入验证码，请核对新邮箱后确认换绑'
+        }
       } else if (Date.now() >= deadline) {
         mailStatus.value = '暂未收到匹配的验证码，请手动输入'
       } else {
@@ -173,6 +181,7 @@ async function refresh() {
       targetMode.value = savedTargetMode.value = settings.targetMode === 'icloud' ? 'icloud' : 'suffix'
       omniMailHost.value = settings.omniMailHost || ''
       autoImportAfterChange.value = !!settings.autoImportAfterChange
+      autoSubmitCode.value = settings.autoSubmitCode !== false
       authorizedMailSite.value = site
       settingsLoaded.value = true
     }
@@ -241,15 +250,29 @@ async function generateIcloudAlias() {
     error.value = (e as Error).message
   } finally { aliasBusy.value = false }
 }
+async function toggleAutoSubmitCode(value: boolean) {
+  if (busy.value || !settingsLoaded.value) return
+  const prev = autoSubmitCode.value
+  autoSubmitCode.value = value
+  busy.value = true; error.value = ''; suffixMessage.value = ''
+  try {
+    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, autoImportAfterChange.value, savedTargetMode.value, value)
+    autoSubmitCode.value = settings.autoSubmitCode !== false
+    suffixMessage.value = value ? '已开启：自动获取验证码后立即提交确认' : '已关闭：自动填入验证码后需手动确认'
+  } catch (e) {
+    autoSubmitCode.value = prev
+    error.value = (e as Error).message
+  } finally { busy.value = false }
+}
 async function toggleAutoImport(value: boolean) {
   if (busy.value || !settingsLoaded.value) return
   const prev = autoImportAfterChange.value
   autoImportAfterChange.value = value
   busy.value = true; error.value = ''; suffixMessage.value = ''
   try {
-    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, value, savedTargetMode.value)
+    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, value, savedTargetMode.value, autoSubmitCode.value)
     autoImportAfterChange.value = !!settings.autoImportAfterChange
-    suffixMessage.value = value ? '已开启：关联账号换绑成功后自动登录并同步配置' : '已关闭：换绑成功后需手动确认导入'
+    suffixMessage.value = value ? '已开启：换绑成功后自动登录并同步配置' : '已关闭：换绑成功后需手动确认导入'
   } catch (e) {
     autoImportAfterChange.value = prev
     error.value = (e as Error).message
@@ -306,9 +329,11 @@ async function confirmCode() {
   if (!active.value || !waiting.value || busy.value || !props.enabled) return
   if (!/^[0-9]{6}$/.test(code.value.trim())) { error.value = '请输入六位邮箱验证码'; return }
   busy.value = true; error.value = ''
-  try { records.value = (await api.emailCode(active.value.requestId, code.value.trim())).records }
-  catch (e) { error.value = `${(e as Error).message}，请刷新核对当前状态` }
-  finally { code.value = ''; busy.value = false }
+  try {
+    records.value = (await api.emailCode(active.value.requestId, code.value.trim())).records
+    code.value = ''
+  } catch (e) { error.value = `${(e as Error).message}，请刷新核对当前状态` }
+  finally { busy.value = false }
 }
 async function cancel() {
   if (!active.value || busy.value) return
@@ -472,10 +497,15 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
           </template>
           <Notice v-else tone="info">从账号列表点击“换绑”时不再按原前缀拼接后缀，改为一键调用 OmniMail 创建全新 iCloud Hide My Email 随机地址（原邮箱本身为 @icloud.com 也适用）。需在 OmniMail 连接已开通 iCloud+ 且配置有效 Cookie 的账号。</Notice>
           <label class="form-actions">
+            <span>自动提交已获取的验证码</span>
+            <ZSwitch :model-value="autoSubmitCode" :disabled="busy || !settingsLoaded" aria-label="自动提交已获取的验证码" @update:model-value="toggleAutoSubmitCode" />
+          </label>
+          <small class="muted">默认开启。OmniMail / iCloud 拉到 6 位验证码后立即自动提交确认；仅 Cookie 的 Web 摘要模式无 To 头，请保持单账号串行换绑。</small>
+          <label class="form-actions">
             <span>换绑成功后自动登录并同步配置</span>
             <ZSwitch :model-value="autoImportAfterChange" :disabled="busy || !settingsLoaded" aria-label="换绑成功后自动登录并同步配置" @update:model-value="toggleAutoImport" />
           </label>
-          <small class="muted">仅对从“账号重新授权”列表发起的关联账号换绑生效，换绑成功后自动使用新邮箱登录并沿用原账号配置。</small>
+          <small class="muted">换绑成功后自动使用新邮箱登录并同步原账号配置（手动换绑页发起时，若 CPR 中存在唯一匹配邮箱且备注有效也会自动关联并登录）。</small>
           <Notice v-if="suffixMessage" tone="success" role="status">{{ suffixMessage }}</Notice>
         </div>
       </ZCard>

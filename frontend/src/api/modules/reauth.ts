@@ -4,8 +4,8 @@ import { parseAccounts, parseConfig, parseJobs, parseTick, parseOptions, parseEm
 
 export const api = {
   emailSettings: () => request('GET', 'api/email-settings').then(parseEmailSettings),
-  saveEmailSettings: (emailSuffix: string, omniMailHost?: string, omniMailTimeoutSeconds?: number, autoImportAfterChange?: boolean, targetMode?: 'suffix' | 'icloud') =>
-    request('POST', 'api/email-settings', { emailSuffix, omniMailHost, omniMailTimeoutSeconds, autoImportAfterChange, targetMode }).then(parseEmailSettings),
+  saveEmailSettings: (emailSuffix: string, omniMailHost?: string, omniMailTimeoutSeconds?: number, autoImportAfterChange?: boolean, targetMode?: 'suffix' | 'icloud', autoSubmitCode?: boolean) =>
+    request('POST', 'api/email-settings', { emailSuffix, omniMailHost, omniMailTimeoutSeconds, autoImportAfterChange, targetMode, autoSubmitCode }).then(parseEmailSettings),
   checkMailConfig: (host: string, timeoutSeconds: number) =>
     request('POST', 'api/omnimail-check', { host, timeoutSeconds }).then(parseMailConfig),
   mailDomains: (host: string, timeoutSeconds: number, accessToken: string) =>

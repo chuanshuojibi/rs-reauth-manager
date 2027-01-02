@@ -38,6 +38,7 @@ const emailCodeAccount = computed(() => accounts.value.find(account => account.i
 const emailCode = ref('')
 const emailCodeSending = ref(false)
 const emailCodeSentFor = ref('')
+const emailCodeAutoSentFor = ref('')
 const reauthMailStatus = ref('')
 watch(() => enabled.value && emailCodeJob.value ? emailCodeJob.value.requestId : undefined, (id, _, cleanup) => {
   emailCode.value = ''
@@ -48,6 +49,7 @@ watch(() => enabled.value && emailCodeJob.value ? emailCodeJob.value.requestId :
   cleanup(() => { cancelled = true; clearTimeout(retry) })
   const deadline = Date.now() + 120000
   const stopped = () => cancelled || !!emailCode.value || emailCodeSending.value || emailCodeSentFor.value === id
+  const autoSubmitPromise = api.emailSettings().then(s => s.autoSubmitCode !== false).catch(() => true)
   async function readCode(requestId: string) {
     if (stopped()) return
     reauthMailStatus.value = '正在通过 OmniMail / iCloud 获取验证码，也可手动输入'
@@ -56,7 +58,15 @@ watch(() => enabled.value && emailCodeJob.value ? emailCodeJob.value.requestId :
       if (stopped()) return
       if (result) {
         emailCode.value = result
-        reauthMailStatus.value = '已自动填入验证码，请核对后提交'
+        const autoSubmit = await autoSubmitPromise
+        if (cancelled || emailCodeSending.value || emailCodeSentFor.value === requestId) return
+        if (autoSubmit && emailCodeAutoSentFor.value !== requestId) {
+          emailCodeAutoSentFor.value = requestId
+          reauthMailStatus.value = '已自动获取验证码，正在自动提交…'
+          void submitReauthEmailCode()
+        } else {
+          reauthMailStatus.value = '已自动填入验证码，请核对后提交'
+        }
       } else if (Date.now() >= deadline) {
         reauthMailStatus.value = '暂未收到匹配的验证码，请手动输入'
       } else {

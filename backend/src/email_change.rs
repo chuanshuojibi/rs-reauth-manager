@@ -143,6 +143,8 @@ pub struct Settings {
     auto_import_after_change: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_submit_code: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -156,6 +158,8 @@ struct SettingsPatch {
     auto_import_after_change: Option<bool>,
     #[serde(default)]
     target_mode: Option<String>,
+    #[serde(default)]
+    auto_submit_code: Option<bool>,
 }
 fn normalize_target_mode(value: &str) -> Result<Option<String>, PluginFault> {
     match value.trim() {
@@ -233,6 +237,12 @@ pub async fn settings(host: &HostClient, payload: Option<&[u8]>) -> Result<Value
         target_mode: match patch.target_mode {
             None => saved.target_mode,
             Some(mode) => normalize_target_mode(&mode)?,
+        },
+        // 默认自动提交，仅在显式关闭（false）时写入字段以兼容旧设置对象
+        auto_submit_code: match patch.auto_submit_code {
+            None => saved.auto_submit_code,
+            Some(false) => Some(false),
+            Some(true) => None,
         },
     };
     if let Some(seconds) = request.omni_mail_timeout_seconds {
@@ -612,11 +622,12 @@ pub async fn tick(
     while record.logs.len() > 100 {
         record.logs.remove(0);
     }
-    let mut auto_import_id = if ended
-        && record.status == "success"
-        && record.source_account_id.is_some()
-    {
-        Some(record.request_id.clone())
+    let mut auto_import_id = if ended && record.status == "success" {
+        Some((
+            record.request_id.clone(),
+            record.email.clone(),
+            record.source_account_id.is_some(),
+        ))
     } else {
         None
     };
@@ -634,10 +645,63 @@ pub async fn tick(
     if ended {
         manager.email_change.take();
     }
-    if let Some(change_id) = auto_import_id.take()
+    if let Some((change_id, old_email, has_source)) = auto_import_id.take()
         && load_settings(host).await?.0.auto_import_after_change
     {
-        return Ok(Some(change_id));
+        if has_source {
+            return Ok(Some(change_id));
+        }
+        // 手动换绑页发起时，尝试在 CPR 中按原邮箱唯一匹配并自动关联
+        let matched = match crate::rows(host).await {
+            Ok(data) => data["accounts"].as_array().and_then(|items| {
+                let hits: Vec<&Value> = items
+                    .iter()
+                    .filter(|a| {
+                        a["email"]
+                            .as_str()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(&old_email))
+                    })
+                    .collect();
+                if hits.len() == 1 {
+                    let a = hits[0];
+                    let id = a["id"].as_str()?;
+                    let valid = a["notesValid"].as_bool().unwrap_or(false);
+                    Some((id.to_owned(), valid))
+                } else {
+                    None
+                }
+            }),
+            Err(_) => None,
+        };
+        match matched {
+            Some((id, true)) => {
+                let (mut records, version) = load(host).await?;
+                if let Some(rec) = records.iter_mut().find(|r| r.request_id == change_id) {
+                    rec.source_account_id = Some(id);
+                    rec.logs.push(crate::diagnostics::lifecycle(
+                        "已按原邮箱唯一匹配到 CPR 账号，准备自动登录并同步配置",
+                    ));
+                    save(host, &records, version).await?;
+                    return Ok(Some(change_id));
+                }
+            }
+            Some((_, false)) => {
+                let _ = append_log(
+                    host,
+                    &change_id,
+                    "换绑成功：匹配到 CPR 原账号，但其备注格式无效，无法自动同步登录，请补全备注或手动导入新资料",
+                )
+                .await;
+            }
+            None => {
+                let _ = append_log(
+                    host,
+                    &change_id,
+                    "换绑成功：未在 CPR 中找到唯一匹配的原账号，未自动登录，请到「账号导入」使用已保存的新资料导入",
+                )
+                .await;
+            }
+        }
     }
     Ok(None)
 }

@@ -99,7 +99,7 @@ export function parseEmailCredentials(value: unknown): string {
 }
 export function parseEmailSettings(value: unknown) {
   if (!isRecord(value) || typeof value.emailSuffix !== 'string' || value.emailSuffix.length > 253) throw new Error('邮箱后缀设置格式无效')
-  const { emailSuffix, omniMailHost, omniMailTimeoutSeconds, autoImportAfterChange, targetMode } = value
+  const { emailSuffix, omniMailHost, omniMailTimeoutSeconds, autoImportAfterChange, targetMode, autoSubmitCode } = value
   if (omniMailHost !== undefined && (typeof omniMailHost !== 'string' || omniMailHost.length > 253))
     throw new Error('OmniMail 站点域名无效')
   if (omniMailTimeoutSeconds !== undefined && (typeof omniMailTimeoutSeconds !== 'number' || !Number.isInteger(omniMailTimeoutSeconds) || omniMailTimeoutSeconds < 2 || omniMailTimeoutSeconds > 10))
@@ -108,7 +108,9 @@ export function parseEmailSettings(value: unknown) {
     throw new Error('换绑后自动登录配置无效')
   if (targetMode !== undefined && targetMode !== 'suffix' && targetMode !== 'icloud')
     throw new Error('换绑目标模式配置无效')
-  return { emailSuffix, ...(omniMailHost !== undefined && { omniMailHost }), ...(omniMailTimeoutSeconds !== undefined && { omniMailTimeoutSeconds }), ...(autoImportAfterChange !== undefined && { autoImportAfterChange }), ...(targetMode !== undefined && { targetMode }) }
+  if (autoSubmitCode !== undefined && typeof autoSubmitCode !== 'boolean')
+    throw new Error('自动提交验证码配置无效')
+  return { emailSuffix, ...(omniMailHost !== undefined && { omniMailHost }), ...(omniMailTimeoutSeconds !== undefined && { omniMailTimeoutSeconds }), ...(autoImportAfterChange !== undefined && { autoImportAfterChange }), ...(targetMode !== undefined && { targetMode }), ...(autoSubmitCode !== undefined && { autoSubmitCode }) }
 }
 
 export function parseMailConfig(value: unknown) {
