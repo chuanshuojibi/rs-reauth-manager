@@ -59,6 +59,7 @@ h2, h3 { margin: 0; }
 .cred { display: grid; gap: 4px; padding: 4px 0; white-space: normal; }
 .cred-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .expiry { font-size: var(--z-font-size-xs); color: var(--z-color-text-tertiary); font-variant-numeric: tabular-nums; }
+.auth-age { font-size: var(--z-font-size-xs); color: var(--z-color-text-secondary); font-variant-numeric: tabular-nums; }
 .expiry-warning { color: var(--z-color-warning-text); } .expiry-danger { color: var(--z-color-error-text); }
 .proxy { font-family: var(--z-font-family-code); font-size: var(--z-font-size-xs); color: var(--z-color-text-secondary); overflow-wrap: anywhere; }
 .result { display: grid; gap: 3px; padding: 4px 0; white-space: normal; }

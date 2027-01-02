@@ -50,3 +50,21 @@ export function expiryInfo(value: string | null, now = Date.now()): { text: stri
   if (hours < 24) return { text: `${Math.floor(hours)} 小时后到期`, tone: 'warning', title }
   return { text: `${Math.floor(hours / 24)} 天后到期`, tone: 'default', title }
 }
+export function ageInfo(addedAt?: string | null, updatedAt?: string | null, now = Date.now()): { text: string; date: string; title: string; ms: number | null } {
+  const at = addedAt ? new Date(addedAt).getTime() : NaN
+  if (!Number.isFinite(at)) return { text: '未知', date: '', title: '', ms: null }
+  const d = new Date(at)
+  const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  const elapsed = Math.max(0, now - at)
+  const hours = elapsed / 3600000
+  const text = hours < 1
+    ? `${Math.max(1, Math.floor(elapsed / 60000))} 分钟前`
+    : hours < 24
+      ? `${Math.floor(hours)} 小时前`
+      : `${Math.floor(hours / 24)} 天前`
+  const parts = [`加入/授权时间：${displayTime(addedAt)}`]
+  if (updatedAt && updatedAt !== addedAt && Number.isFinite(new Date(updatedAt).getTime())) {
+    parts.push(`最近更新：${displayTime(updatedAt)}`)
+  }
+  return { text, date, title: parts.join('\n'), ms: at }
+}

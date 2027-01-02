@@ -473,7 +473,7 @@ async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
                     },
                 )
                 .collect::<Result<Vec<_>, _>>()?;
-            rows.push(json!({"id":a["id"],"name":a["name"],"email":a["email"],"enabled":a["enabled"],"planType":a["planType"],"status":a["status"],"accessTokenExpiresAt":a["accessTokenExpiresAt"],"proxy":a["outboundProxyEndpoint"],"notesValid":notes_valid(a),"groups":groups,"workspaceId":a["accountId"]}));
+            rows.push(json!({"id":a["id"],"name":a["name"],"email":a["email"],"enabled":a["enabled"],"planType":a["planType"],"status":a["status"],"accessTokenExpiresAt":a["accessTokenExpiresAt"],"addedAt":a["addedAt"],"updatedAt":a["updatedAt"],"proxy":a["outboundProxyEndpoint"],"notesValid":notes_valid(a),"groups":groups,"workspaceId":a["accountId"]}));
         }
         if items.len() < 100 {
             return Ok(json!({"accounts":rows}));

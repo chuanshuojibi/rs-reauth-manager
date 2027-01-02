@@ -8,7 +8,7 @@ import type { Account, Job } from './types'
 export function useReauthManager() {
   const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), selected = ref<string[]>([])
   const blockedAccountIds = ref(new Set<string>())
-  const loading = ref(false), busy = ref(false), error = ref(''), search = ref(''), plan = ref('all'), filter = ref('all'), page = ref(1), pageSize = ref(20)
+  const loading = ref(false), busy = ref(false), error = ref(''), search = ref(''), plan = ref('all'), filter = ref('all'), sort = ref<'default' | 'oldest' | 'newest'>('default'), page = ref(1), pageSize = ref(20)
   const enabled = ref(false), loaded = ref(false)
   const group = ref('all')
   const showLogout = ref(false), logoutTargets = ref<Account[]>([])
@@ -86,21 +86,34 @@ export function useReauthManager() {
     }
     return [{ value: 'all', label: `全部分组（${accounts.value.length}）` }, { value: 'ungrouped', label: `未分组（${accounts.value.filter(a => !a.groups.length).length}）` }, ...[...groups].sort((a, b) => a[1].name.localeCompare(b[1].name, 'zh-CN') || a[0].localeCompare(b[0])).map(([id, g]) => ({ value: `group:${id}`, label: `${g.name}（${g.count}）` }))]
   })
-  const filtered = computed(() => accounts.value.filter(a => {
-    if (group.value === 'ungrouped' && a.groups.length || group.value.startsWith('group:') && !a.groups.some(g => `group:${g.id}` === group.value)) return false
-    if (plan.value !== 'all' && planKey(a.planType) !== plan.value) return false
-    if (search.value && !`${a.id} ${a.name} ${a.email || ''} ${a.proxy || ''} ${a.groups.map(group => group.name).join(' ')}`.toLowerCase().includes(search.value.trim().toLowerCase())) return false
-    const job = jobOf(a)
-    const batchJob = batchByAccount.value.get(a.id)
-    return filter.value === 'all' || filter.value === 'error' && needsReauth(a) || filter.value === 'ready' && ready(a) || filter.value === 'active' && isActive(job) || filter.value === 'failed' && isUnfinished(batchJob) || filter.value === 'success' && batchJob?.status === 'success' || filter.value === 'invalid' && !a.notesValid || filter.value === 'disabled' && !a.enabled
-  }))
+  const filtered = computed(() => {
+    const matched = accounts.value.filter(a => {
+      if (group.value === 'ungrouped' && a.groups.length || group.value.startsWith('group:') && !a.groups.some(g => `group:${g.id}` === group.value)) return false
+      if (plan.value !== 'all' && planKey(a.planType) !== plan.value) return false
+      if (search.value && !`${a.id} ${a.name} ${a.email || ''} ${a.proxy || ''} ${a.groups.map(group => group.name).join(' ')}`.toLowerCase().includes(search.value.trim().toLowerCase())) return false
+      const job = jobOf(a)
+      const batchJob = batchByAccount.value.get(a.id)
+      return filter.value === 'all' || filter.value === 'error' && needsReauth(a) || filter.value === 'ready' && ready(a) || filter.value === 'active' && isActive(job) || filter.value === 'failed' && isUnfinished(batchJob) || filter.value === 'success' && batchJob?.status === 'success' || filter.value === 'invalid' && !a.notesValid || filter.value === 'disabled' && !a.enabled
+    })
+    if (sort.value === 'default') return matched
+    const dir = sort.value === 'oldest' ? 1 : -1
+    return [...matched].sort((a, b) => {
+      const ta = a.addedAt ? new Date(a.addedAt).getTime() : NaN
+      const tb = b.addedAt ? new Date(b.addedAt).getTime() : NaN
+      const va = Number.isFinite(ta), vb = Number.isFinite(tb)
+      if (!va && !vb) return 0
+      if (!va) return 1
+      if (!vb) return -1
+      return (ta - tb) * dir
+    })
+  })
   const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
   const pageCandidates = computed(() => visible.value.filter(a => ready(a) || logoutReady(a)))
   const pageSelected = computed(() => !!pageCandidates.value.length && pageCandidates.value.every(a => selected.value.includes(a.id)))
   const pageIndeterminate = computed(() => !pageSelected.value && pageCandidates.value.some(a => selected.value.includes(a.id)))
   const chosen = computed(() => accounts.value.filter(a => selected.value.includes(a.id) && ready(a)))
   const chosenLogout = computed(() => accounts.value.filter(a => selected.value.includes(a.id) && logoutReady(a)))
-  watch([search, group, plan, filter, pageSize], () => page.value = 1)
+  watch([search, group, plan, filter, sort, pageSize], () => page.value = 1)
   watch(group, () => selected.value = [])
   watch(() => filtered.value.length, n => { page.value = Math.min(page.value, Math.max(1, Math.ceil(n / pageSize.value))) })
   function selectOne(id: string, checked: boolean) { selected.value = checked ? [...new Set([...selected.value, id])] : selected.value.filter(v => v !== id) }
@@ -204,7 +217,7 @@ export function useReauthManager() {
     await poll()
   })
   onUnmounted(() => { destroyed = true; document.removeEventListener('visibilitychange', onVisibility); clearTimeout(timer) })
-  return { accounts, jobs, blockedAccountIds, selected, loading, busy, error, enabled, loaded, pageIndeterminate, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageCandidates, pageSelected, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback }
+  return { accounts, jobs, blockedAccountIds, selected, loading, busy, error, enabled, loaded, pageIndeterminate, search, plan, group, groupOptions, filter, sort, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageCandidates, pageSelected, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback }
 }
 
 export type ReauthManager = ReturnType<typeof useReauthManager>

@@ -31,6 +31,8 @@ function account(value: unknown): value is Account {
   return isRecord(value) && typeof value.id === 'string' && typeof value.name === 'string'
     && nullableString(value.email) && nullableString(value.planType) && nullableString(value.proxy)
     && nullableString(value.accessTokenExpiresAt) && typeof value.enabled === 'boolean'
+    && (value.addedAt === undefined || nullableString(value.addedAt))
+    && (value.updatedAt === undefined || nullableString(value.updatedAt))
     && (value.workspaceId === undefined || nullableString(value.workspaceId))
     && typeof value.notesValid === 'boolean' && typeof value.status === 'string'
     && Array.isArray(value.groups) && value.groups.every(group => isRecord(group) && typeof group.id === 'string' && typeof group.name === 'string')
