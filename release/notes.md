@@ -1,3 +1,11 @@
+# v0.14.63
+
+换绑支持「iCloud 随机隐藏邮箱」双模式，解决原邮箱本身为 `@icloud.com` 时无法靠拼接后缀换绑的问题。Linux x86_64，glibc 2.28+。
+
+- **双模式目标邮箱配置**：「账户邮箱换绑 → 一键换绑配置」新增「自定义域名后缀 / iCloud 随机隐藏邮箱」切换；选择 iCloud 模式后，从账号列表发起换绑不再按 `原前缀@后缀` 拼接，也不再强制锁定新邮箱框为只读。
+- **一键随机生成 Hide My Email**：`api/omnimail-session` 新增 `createIcloudAlias` 操作，调用 OmniMail `POST /api/icloud/aliases`（优先选用同时配置了 IMAP 应用专用密码的活跃 Cookie 账号，自动以原邮箱作为标签并接受 HTTP 201 响应），在换绑弹窗和手动页点击「随机生成 iCloud」即可创建并填入新地址。
+- **后端校验兼容**：`email-settings` 新增可选 `targetMode` 字段（默认省略保持兼容），在 `icloud` 模式下允许任意不同于原邮箱的合法 `@icloud.com` / `@me.com` / `@mac.com` 目标地址。
+
 # v0.14.62
 
 打通 OmniMail 仅配置 iCloud Cookie 时的 Web 摘要验证码读取，支持 Apple 隐藏邮箱发件人改写与中文「登录代码」主题。Linux x86_64，glibc 2.28+。

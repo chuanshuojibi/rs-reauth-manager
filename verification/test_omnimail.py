@@ -188,3 +188,31 @@ class OmniMailTests(unittest.TestCase):
                 {"messages": [msg], "method": "web"},
             ]
             self.assertEqual(omnimail.run(params), {"code": "930815"})
+
+    def test_icloud_create_alias_prefers_imap_and_accepts_201(self):
+        params = self.params | {"accessToken": self.token, "createIcloudAlias": True, "label": "old@icloud.com\n"}
+        web_only = {"id": "ic_web", "status": "active", "hasCookies": True, "hasAppPassword": False}
+        imap_too = {"id": "ic_both", "status": "active", "hasCookies": True, "hasAppPassword": True}
+        with patch.object(omnimail, "PublicHTTPS") as ctor:
+            r1 = MagicMock()
+            r1.status = 200
+            r1.headers.get_content_type.return_value = "application/json"
+            r1.read.return_value = json.dumps({"accounts": [web_only, imap_too]}).encode()
+            r2 = MagicMock()
+            r2.status = 201
+            r2.headers.get_content_type.return_value = "application/json"
+            r2.read.return_value = json.dumps({"alias": {"email": "Moss-Grove.8x@icloud.com"}}).encode()
+            c1, c2 = MagicMock(), MagicMock()
+            c1.getresponse.return_value.__enter__.return_value = r1
+            c2.getresponse.return_value.__enter__.return_value = r2
+            ctor.side_effect = [c1, c2]
+            self.assertEqual(omnimail.run(params), {"email": "moss-grove.8x@icloud.com"})
+            c2.request.assert_called_once_with(
+                "POST",
+                "/api/icloud/aliases",
+                body=json.dumps({"accountId": "ic_both", "label": "old@icloud.com"}).encode(),
+                headers={"Accept": "application/json", "Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
+            )
+        # No Cookie-enabled active account yields icloud_missing.
+        with patch.object(omnimail, "request", return_value={"accounts": [{"id": "ic_imap", "status": "active", "hasCookies": False, "hasAppPassword": True}]}):
+            self.assertEqual(omnimail.run(params), {"error": "icloud_missing"})

@@ -182,6 +182,10 @@ enum Operation {
         #[serde(default)]
         kind: Option<String>,
     },
+    CreateIcloudAlias {
+        #[serde(default)]
+        label: Option<String>,
+    },
 }
 
 async fn reauth_mail_target(
@@ -240,17 +244,27 @@ pub(super) async fn handle(
         serde_json::from_slice(&call.payload).map_err(|_| fault("OmniMail 操作无效"))?;
     let host = &call.host;
     let mut session = load(host).await?;
-    let (request_id, kind) = match op {
+    let site = session.site.clone();
+    let (request_id, kind, alias_label) = match op {
         Operation::Status => return Ok(json!({"site":session.site})),
         Operation::Forget => return session.forget(manager, host).await,
-        Operation::Code { request_id, kind } => (request_id, kind),
+        Operation::Code { request_id, kind } => (Some(request_id), kind, None),
+        Operation::CreateIcloudAlias { label } => (None, None, Some(label.unwrap_or_default())),
     };
-    let site = session.site.clone();
     if site.is_empty() {
         return Err(fault("请先在参数配置中登录 OmniMail 并保存授权"));
     }
-    let (address, since, seconds) =
-        resolve_target(manager, host, &request_id, kind.as_deref(), &site).await?;
+    let (address, since, seconds) = if let Some(ref request_id) = request_id {
+        let (addr, ts, sec) =
+            resolve_target(manager, host, request_id, kind.as_deref(), &site).await?;
+        (Some(addr), Some(ts), sec)
+    } else {
+        let (configured_site, _, sec) = crate::email_change::mail_settings_info(host).await?;
+        if configured_site.as_deref() != Some(&site) {
+            return Err(fault("OmniMail 授权站点与已保存站点不符，请先同步站点"));
+        }
+        (None, None, sec.max(10))
+    };
     let mut cached = ACCESS
         .lock()
         .await
@@ -272,17 +286,44 @@ pub(super) async fn handle(
             cached = Some(token(&reply, "accessToken", "om_at_")?.into());
             refreshed = true;
         }
-        let reply = run(manager,json!({"host":site,"timeoutSeconds":seconds,"accessToken":cached,"mailbox":address,"since":since})).await?;
+        let payload = if let Some(ref raw_label) = alias_label {
+            let label: String = raw_label
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            json!({"host":site,"timeoutSeconds":seconds,"accessToken":cached,"createIcloudAlias":true,"label":label})
+        } else {
+            json!({"host":site,"timeoutSeconds":seconds,"accessToken":cached,"mailbox":address,"since":since})
+        };
+        let reply = run(manager, payload).await?;
         if reply["status"] == 401 {
             *ACCESS.lock().await = None;
             cached = None;
             continue;
         }
+        if alias_label.is_some() {
+            let email = reply["email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|e| {
+                    e.len() <= 254
+                        && crate::email_change::is_icloud_email(e)
+                        && e.ends_with("@icloud.com")
+                })
+                .ok_or_else(|| fault("OmniMail 返回的隐藏邮箱地址无效"))?;
+            return Ok(json!({"email":email}));
+        }
         let code = reply["code"]
             .as_str()
             .filter(|c| c.is_empty() || (c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit())))
             .ok_or_else(|| fault("OmniMail 验证码响应无效"))?;
-        resolve_target(manager, host, &request_id, kind.as_deref(), &site).await?;
+        if let Some(ref request_id) = request_id {
+            resolve_target(manager, host, request_id, kind.as_deref(), &site).await?;
+        }
         return Ok(json!({"code":code}));
     }
 }

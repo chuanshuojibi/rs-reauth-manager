@@ -139,7 +139,9 @@ def request(params, path, *, token=None, payload=None):
             headers["Content-Type"] = "application/json"
             conn.request("POST", path, body=json.dumps(payload).encode(), headers=headers)
         with conn.getresponse() as response:
-            if response.status != 200 and not (path == "/api/auth/token" and response.status == 201):
+            if response.status != 200 and not (
+                path in ("/api/auth/token", "/api/icloud/aliases") and response.status == 201
+            ):
                 if path == "/api/auth/token" and response.status in (400, 401, 403, 422):
                     raise RequestError("login")
                 raise RequestError("http", status=response.status)
@@ -309,6 +311,39 @@ def icloud_code(params, token):
     return {"code": ""}
 
 
+def icloud_create_alias(params, token):
+    raw_label = str(params.get("label") or "")
+    label = "".join(ch for ch in raw_label if ord(ch) >= 32 and ord(ch) != 127).strip()[:80]
+    accounts_resp = request(params, "/api/icloud/accounts", token=token)
+    raw_accounts = accounts_resp.get("accounts")
+    if not isinstance(raw_accounts, list):
+        raise ValueError()
+    eligible = [
+        a for a in raw_accounts
+        if isinstance(a, dict)
+        and a.get("hasCookies") is True
+        and a.get("status") == "active"
+        and isinstance(a.get("id"), str)
+        and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", a["id"])
+    ]
+    if not eligible:
+        raise RequestError("icloud_missing")
+    # Prefer accounts with IMAP app password for reliable OTP lookup afterwards.
+    eligible.sort(key=lambda a: 0 if a.get("hasAppPassword") is True else 1)
+    payload = {"accountId": eligible[0]["id"]}
+    if label:
+        payload["label"] = label
+    created = request(params, "/api/icloud/aliases", token=token, payload=payload)
+    alias = created.get("alias")
+    email = alias.get("email") if isinstance(alias, dict) else None
+    if not isinstance(email, str):
+        raise ValueError()
+    email = email.strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[^@\s]{1,64}@icloud\.com", email):
+        raise ValueError()
+    return {"email": email}
+
+
 def inbox_code(params, token):
     address = params["mailbox"].lower()
     if is_icloud_email(address):
@@ -359,6 +394,8 @@ def check(params):
         token = params["accessToken"]
         if not isinstance(token, str) or not re.fullmatch(r"om_at_[A-Za-z0-9_-]{1,1024}", token):
             return {"error": "invalid"}
+        if params.get("createIcloudAlias") is True:
+            return icloud_create_alias(params, token)
         if "mailbox" in params:
             return inbox_code(params, token)
         return catalog_fields(request(params, "/api/domains", token=token), True)

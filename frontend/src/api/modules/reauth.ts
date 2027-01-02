@@ -4,8 +4,8 @@ import { parseAccounts, parseConfig, parseJobs, parseTick, parseOptions, parseEm
 
 export const api = {
   emailSettings: () => request('GET', 'api/email-settings').then(parseEmailSettings),
-  saveEmailSettings: (emailSuffix: string, omniMailHost?: string, omniMailTimeoutSeconds?: number, autoImportAfterChange?: boolean) =>
-    request('POST', 'api/email-settings', { emailSuffix, omniMailHost, omniMailTimeoutSeconds, autoImportAfterChange }).then(parseEmailSettings),
+  saveEmailSettings: (emailSuffix: string, omniMailHost?: string, omniMailTimeoutSeconds?: number, autoImportAfterChange?: boolean, targetMode?: 'suffix' | 'icloud') =>
+    request('POST', 'api/email-settings', { emailSuffix, omniMailHost, omniMailTimeoutSeconds, autoImportAfterChange, targetMode }).then(parseEmailSettings),
   checkMailConfig: (host: string, timeoutSeconds: number) =>
     request('POST', 'api/omnimail-check', { host, timeoutSeconds }).then(parseMailConfig),
   mailDomains: (host: string, timeoutSeconds: number, accessToken: string) =>
@@ -26,6 +26,12 @@ export const api = {
     if (!isRecord(data) || typeof data.code !== 'string' || !/^(?:[0-9]{6})?$/.test(data.code))
       throw new Error('OmniMail 验证码响应无效')
     return data.code
+  },
+  createIcloudAlias: async (label?: string) => {
+    const data = await request('POST', 'api/omnimail-session', { action: 'createIcloudAlias', ...(label ? { label } : {}) })
+    if (!isRecord(data) || typeof data.email !== 'string' || !/^[^\s@]+@icloud\.com$/i.test(data.email))
+      throw new Error('OmniMail 返回的隐藏邮箱地址无效')
+    return data.email
   },
   emailChanges: () => request('GET', 'api/email-changes').then(parseEmailChanges),
   emailBegin: (input: EmailChangeRequest) => request('POST', 'api/email-begin', input).then(parseEmailChanges),

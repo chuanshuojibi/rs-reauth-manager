@@ -12,7 +12,7 @@ export function installPreview() {
   let enabled = true
   const emailChanges: EmailChangeRecord[] = []
   const emailCredentials = new Map<string, string>()
-  let emailSuffix = '', omniMailHost = '', omniMailTimeoutSeconds = 5
+  let emailSuffix = '', omniMailHost = '', omniMailTimeoutSeconds = 5, targetMode: 'suffix' | 'icloud' | undefined = undefined
   let automation = defaultAutomation()
   let emailCodePolicy = 'wait'
   const scheduling = schedulingPolicy()
@@ -30,9 +30,13 @@ export function installPreview() {
       if (input.method === 'POST') emailSuffix = normalizeEmailSuffix(body.emailSuffix)
       if (input.method === 'POST' && body.omniMailHost !== undefined) omniMailHost = body.omniMailHost
       if (input.method === 'POST' && body.omniMailTimeoutSeconds !== undefined) omniMailTimeoutSeconds = body.omniMailTimeoutSeconds
-      return encode({ emailSuffix, omniMailHost, omniMailTimeoutSeconds })
+      if (input.method === 'POST' && body.targetMode !== undefined) targetMode = body.targetMode === 'icloud' ? 'icloud' : undefined
+      return encode({ emailSuffix, omniMailHost, omniMailTimeoutSeconds, ...(targetMode ? { targetMode } : {}) })
     }
-    if (input.path === 'api/omnimail-session') return encode({ site: '', code: '' })
+    if (input.path === 'api/omnimail-session') {
+      if (body.action === 'createIcloudAlias') return encode({ email: `preview-${Math.random().toString(36).slice(2, 6)}@icloud.com` })
+      return encode({ site: '', code: '' })
+    }
     if (input.path === 'api/omnimail-check') throw new Error('预览模式不连接 OmniMail，请在插件中测试')
     if (input.path === 'api/email-begin') {
       if (!enabled) throw new Error('插件已关闭')

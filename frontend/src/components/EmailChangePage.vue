@@ -6,6 +6,7 @@ import { ZInput } from '@codex-proxy/ui/input'
 import { ZTextarea } from '@codex-proxy/ui/textarea'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZDialog } from '@codex-proxy/ui/dialog'
+import { ZSegmented } from '@codex-proxy/ui/segmented'
 import { ZSwitch } from '@codex-proxy/ui/switch'
 import { centerInFrame } from '../utilities/centerInFrame'
 import ChangedEmailImport from './ChangedEmailImport.vue'
@@ -31,8 +32,20 @@ const selectedProxy = computed(() => proxies.value.find(p => p.id === proxyMode.
 const proxyOptions = computed(() => [{ value: '', label: '直连' }, { value: 'manual', label: '手动输入代理' }, ...proxies.value.filter(p => p.enabled).map(p => ({ value: p.id, label: `${p.name} · ${p.endpoint}` }))])
 watch(proxyMode, () => { proxy.value = '' })
 const suffix = ref(''), settingsLoaded = ref(false), savedSuffix = ref(''), suffixMessage = ref('')
+const targetMode = ref<'suffix' | 'icloud'>('suffix')
+const savedTargetMode = ref<'suffix' | 'icloud'>('suffix')
+const targetModeOptions = [
+  { value: 'suffix', label: '自定义域名后缀' },
+  { value: 'icloud', label: 'iCloud 随机隐藏邮箱' },
+]
+const aliasBusy = ref(false)
+const aliasMessage = ref('')
 const suffixPreview = computed(() => emailWithSuffix(email.value || 'abc@icloud.com', suffix.value))
-watch([email, suffix], ([currentEmail, currentSuffix], [oldEmail, oldSuffix]) => {
+watch([email, suffix, targetMode], ([currentEmail, currentSuffix, currentMode], [oldEmail, oldSuffix, oldMode]) => {
+  if (currentMode === 'icloud') {
+    if (oldMode === 'suffix' && newEmail.value === emailWithSuffix(oldEmail, oldSuffix)) newEmail.value = ''
+    return
+  }
   const generated = emailWithSuffix(currentEmail, currentSuffix)
   if (generated) newEmail.value = generated
   else if (newEmail.value === emailWithSuffix(oldEmail, oldSuffix)) newEmail.value = ''
@@ -123,6 +136,7 @@ const stageTitle = computed(() => {
 const targetError = computed(() => {
   if (!props.sourceAccount || !ready.value) return ''
   if (!props.sourceAccount.notesValid) return '请先将原账号备注更新为 原邮箱----密码----2FA 密钥，再刷新账号列表'
+  if (savedTargetMode.value === 'icloud') return ''
   if (!savedSuffix.value) return '请先在“账户邮箱换绑 → 一键换绑配置”保存邮箱后缀，再重新打开窗口。'
   if (!newEmail.value || newEmail.value.length > 254 || newEmail.value.toLowerCase() === email.value.toLowerCase())
     return '当前后缀生成的新邮箱无效或与原邮箱相同，请修改一键换绑配置。'
@@ -156,6 +170,7 @@ async function refresh() {
       const [settings, site] = await Promise.all([api.emailSettings(), api.mailSite().catch(() => '')])
       if (disposed) return
       suffix.value = savedSuffix.value = settings.emailSuffix
+      targetMode.value = savedTargetMode.value = settings.targetMode === 'icloud' ? 'icloud' : 'suffix'
       omniMailHost.value = settings.omniMailHost || ''
       autoImportAfterChange.value = !!settings.autoImportAfterChange
       authorizedMailSite.value = site
@@ -182,7 +197,7 @@ async function syncAuthorizedSite() {
   if (busy.value || !authorizedMailSite.value) return
   busy.value = true; error.value = ''; suffixMessage.value = ''
   try {
-    const settings = await api.saveEmailSettings(savedSuffix.value, authorizedMailSite.value, undefined, autoImportAfterChange.value)
+    const settings = await api.saveEmailSettings(savedSuffix.value, authorizedMailSite.value, undefined, autoImportAfterChange.value, savedTargetMode.value)
     omniMailHost.value = settings.omniMailHost || authorizedMailSite.value
     suffixMessage.value = `已同步 OmniMail 站点：https://${omniMailHost.value}`
   } catch (e) { error.value = (e as Error).message }
@@ -192,12 +207,39 @@ async function saveSuffix() {
   if (busy.value || !settingsLoaded.value) return
   busy.value = true; error.value = ''; suffixMessage.value = ''
   try {
-    const settings = await api.saveEmailSettings(normalizeEmailSuffix(suffix.value), undefined, undefined, autoImportAfterChange.value)
+    const settings = await api.saveEmailSettings(normalizeEmailSuffix(suffix.value), undefined, undefined, autoImportAfterChange.value, targetMode.value)
     suffix.value = savedSuffix.value = settings.emailSuffix
+    targetMode.value = savedTargetMode.value = settings.targetMode === 'icloud' ? 'icloud' : 'suffix'
     autoImportAfterChange.value = !!settings.autoImportAfterChange
     suffixMessage.value = settings.emailSuffix ? `换绑配置已保存（后缀 ${settings.emailSuffix}）` : '换绑配置已保存，邮箱后缀已清除'
   } catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
+}
+async function changeTargetMode(value: string | number) {
+  const mode = value === 'icloud' ? 'icloud' : 'suffix'
+  if (busy.value || !settingsLoaded.value || mode === savedTargetMode.value) return
+  const prev = targetMode.value
+  targetMode.value = mode
+  busy.value = true; error.value = ''; suffixMessage.value = ''
+  try {
+    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, autoImportAfterChange.value, mode)
+    targetMode.value = savedTargetMode.value = settings.targetMode === 'icloud' ? 'icloud' : 'suffix'
+    suffixMessage.value = mode === 'icloud' ? '已切换为 iCloud 随机隐藏邮箱模式' : '已切换为自定义域名后缀模式'
+  } catch (e) {
+    targetMode.value = prev
+    error.value = (e as Error).message
+  } finally { busy.value = false }
+}
+async function generateIcloudAlias() {
+  if (busy.value || aliasBusy.value || !props.enabled || !authorizedMailSite.value) return
+  aliasBusy.value = true; error.value = ''; aliasMessage.value = ''
+  try {
+    const created = await api.createIcloudAlias(email.value.trim() || undefined)
+    newEmail.value = created
+    aliasMessage.value = `已生成并预留随机隐藏邮箱：${created}`
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally { aliasBusy.value = false }
 }
 async function toggleAutoImport(value: boolean) {
   if (busy.value || !settingsLoaded.value) return
@@ -205,7 +247,7 @@ async function toggleAutoImport(value: boolean) {
   autoImportAfterChange.value = value
   busy.value = true; error.value = ''; suffixMessage.value = ''
   try {
-    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, value)
+    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, value, savedTargetMode.value)
     autoImportAfterChange.value = !!settings.autoImportAfterChange
     suffixMessage.value = value ? '已开启：关联账号换绑成功后自动登录并同步配置' : '已关闭：换绑成功后需手动确认导入'
   } catch (e) {
@@ -233,6 +275,9 @@ async function submit() {
   const validEmail = /^[^\s@]+@[^\s@]+$/
   if (!validEmail.test(email.value.trim()) || !validEmail.test(newEmail.value.trim()) || email.value.trim().toLowerCase() === newEmail.value.trim().toLowerCase()) {
     error.value = '请检查新旧邮箱，新旧邮箱不能相同'; return
+  }
+  if (props.sourceAccount && savedTargetMode.value === 'icloud' && !/@(?:icloud|me|mac)\.com$/i.test(newEmail.value.trim())) {
+    error.value = '当前模式为 iCloud 随机隐藏邮箱，请先点击“随机生成 iCloud”或填入 @icloud.com 地址'; return
   }
   if (!props.sourceAccount && (!password.value || !/^[A-Z2-7]+=*$/i.test(secret.value.trim().replace(/ /g, '')))) {
     error.value = '请填写密码和 Base32 2FA 密钥'; return
@@ -336,13 +381,15 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
         <ZCard as="div" class="settings-card" title="登录资料">
           <div class="settings-fields">
             <div class="form-actions">
-              <span class="muted">{{ savedSuffix ? `已保存后缀：@${savedSuffix}` : '未设置邮箱后缀，可手动填写新邮箱' }}</span>
-              <ZButton v-if="!sourceAccount" size="small" @click.prevent="configPanel?.scrollIntoView({ block: 'center' })">设置换绑后缀</ZButton>
+              <span class="muted">{{ savedTargetMode === 'icloud' ? '目标模式：iCloud 随机隐藏邮箱' : savedSuffix ? `已保存后缀：@${savedSuffix}` : '未设置邮箱后缀，可手动填写新邮箱' }}</span>
+              <ZButton v-if="!sourceAccount" size="small" @click.prevent="configPanel?.scrollIntoView({ block: 'center' })">设置换绑模式</ZButton>
+              <ZButton v-if="authorizedMailSite && (savedTargetMode === 'icloud' || !sourceAccount)" size="small" :loading="aliasBusy" :disabled="busy || aliasBusy || !props.enabled" @click.prevent="generateIcloudAlias">随机生成 iCloud</ZButton>
             </div>
+            <Notice v-if="aliasMessage" tone="success" role="status">{{ aliasMessage }}</Notice>
             <label v-if="!sourceAccount" class="field-label">粘贴登录资料<ZInput :model-value="''" type="password" autocomplete="new-password" placeholder="原邮箱----密码----2FA 密钥" aria-label="粘贴换绑登录资料" @paste.prevent="paste" /></label>
             <div class="form-grid">
               <label class="field-label">原邮箱<ZInput v-model="email" :readonly="!!sourceAccount" type="email" :maxlength="254" aria-label="换绑原邮箱" @paste="paste" /></label>
-              <label class="field-label">新邮箱<ZInput v-model="newEmail" :readonly="!!sourceAccount" type="email" :maxlength="254" aria-label="换绑新邮箱" /></label>
+              <label class="field-label">新邮箱<ZInput v-model="newEmail" :readonly="!!sourceAccount && savedTargetMode !== 'icloud'" type="email" :maxlength="254" :placeholder="savedTargetMode === 'icloud' ? '点击“随机生成 iCloud”或粘贴隐藏邮箱' : ''" aria-label="换绑新邮箱" /></label>
               <label v-if="!sourceAccount" class="field-label">密码<ZInput v-model="password" type="password" autocomplete="new-password" aria-label="换绑账号密码" /></label>
               <label v-if="!sourceAccount" class="field-label">2FA 密钥<ZInput v-model="secret" type="password" autocomplete="new-password" placeholder="Base32 验证器密钥，非六位动态码" aria-label="换绑账号 2FA 密钥" /></label>
             </div>
@@ -415,14 +462,20 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
               <ZButton size="small" :disabled="busy" @click="syncAuthorizedSite">立即同步站点</ZButton>
             </div>
           </Notice>
-          <label class="field-label">换绑后缀<ZInput v-model="suffix" :maxlength="254" :disabled="busy || !settingsLoaded" placeholder="例如 bb.com，留空可取消自动填写" aria-label="换绑邮箱后缀" /><small>保留原邮箱 @ 前的部分，自动生成新邮箱，生成后仍可手动修改</small></label>
+          <label class="field-label">目标邮箱模式
+            <ZSegmented :model-value="targetMode" :options="targetModeOptions" :disabled="busy || !settingsLoaded" aria-label="换绑目标邮箱模式" @update:model-value="changeTargetMode" />
+          </label>
+          <template v-if="targetMode === 'suffix'">
+            <label class="field-label">换绑后缀<ZInput v-model="suffix" :maxlength="254" :disabled="busy || !settingsLoaded" placeholder="例如 bb.com，留空可取消自动填写" aria-label="换绑邮箱后缀" /><small>保留原邮箱 @ 前的部分，自动生成新邮箱，生成后仍可手动修改</small></label>
+            <p v-if="suffixPreview" class="muted">预览：{{ email || 'abc@icloud.com' }} → {{ suffixPreview }}</p>
+            <div class="form-actions"><ZButton :loading="busy" :disabled="busy || !settingsLoaded" @click="saveSuffix">保存邮箱后缀</ZButton><span class="muted">{{ suffix !== savedSuffix ? '后缀尚未保存' : savedSuffix ? `已保存：${savedSuffix}` : '未设置自动换绑后缀' }}</span></div>
+          </template>
+          <Notice v-else tone="info">从账号列表点击“换绑”时不再按原前缀拼接后缀，改为一键调用 OmniMail 创建全新 iCloud Hide My Email 随机地址（原邮箱本身为 @icloud.com 也适用）。需在 OmniMail 连接已开通 iCloud+ 且配置有效 Cookie 的账号。</Notice>
           <label class="form-actions">
             <span>换绑成功后自动登录并同步配置</span>
             <ZSwitch :model-value="autoImportAfterChange" :disabled="busy || !settingsLoaded" aria-label="换绑成功后自动登录并同步配置" @update:model-value="toggleAutoImport" />
           </label>
           <small class="muted">仅对从“账号重新授权”列表发起的关联账号换绑生效，换绑成功后自动使用新邮箱登录并沿用原账号配置。</small>
-          <p v-if="suffixPreview" class="muted">预览：{{ email || 'abc@icloud.com' }} → {{ suffixPreview }}</p>
-          <div class="form-actions"><ZButton :loading="busy" :disabled="busy || !settingsLoaded" @click="saveSuffix">保存邮箱后缀</ZButton><span class="muted">{{ suffix !== savedSuffix ? '后缀尚未保存' : savedSuffix ? `已保存：${savedSuffix}` : '未设置自动换绑后缀' }}</span></div>
           <Notice v-if="suffixMessage" tone="success" role="status">{{ suffixMessage }}</Notice>
         </div>
       </ZCard>

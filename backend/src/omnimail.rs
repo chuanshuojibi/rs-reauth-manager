@@ -174,6 +174,7 @@ async fn run(manager: &Arc<Mutex<Manager>>, input: Value) -> Result<Value, Plugi
             fault("OmniMail 请求超时，请检查网络或调整超时")
         }
     };
+    let is_icloud_alias = input.get("createIcloudAlias") == Some(&Value::Bool(true));
     let is_icloud_lookup = input
         .get("mailbox")
         .and_then(Value::as_str)
@@ -181,7 +182,7 @@ async fn run(manager: &Arc<Mutex<Manager>>, input: Value) -> Result<Value, Plugi
     let budget = input["timeoutSeconds"].as_u64().ok_or_else(invalid)?
         * if password_login {
             3
-        } else if is_icloud_lookup {
+        } else if is_icloud_lookup || is_icloud_alias {
             4
         } else if input.get("mailbox").is_some() {
             2
@@ -217,7 +218,11 @@ async fn run(manager: &Arc<Mutex<Manager>>, input: Value) -> Result<Value, Plugi
     .map_err(|_| timed_out())??;
     let result: Value = serde_json::from_slice(&output).map_err(|_| failed())?;
     match result["error"].as_str() {
-        Some("http") if result["status"] == 401 && input.get("mailbox").is_some() => Ok(result),
+        Some("http")
+            if result["status"] == 401 && (input.get("mailbox").is_some() || is_icloud_alias) =>
+        {
+            Ok(result)
+        }
         Some("http") => Err(fault(match result["status"].as_u64() {
             Some(401) => "OmniMail 令牌已失效或无效，请重新填写",
             Some(403) => "OmniMail 拒绝访问，请检查权限",
@@ -229,6 +234,9 @@ async fn run(manager: &Arc<Mutex<Manager>>, input: Value) -> Result<Value, Plugi
         Some("login") => Err(fault("OmniMail 登录失败，请检查邮箱、密码和 MFA 验证码")),
         Some("session") => Err(fault(
             "未能确认 OmniMail 会话已撤销，请在设备管理中核对并撤销本次登录",
+        )),
+        Some("icloud_missing") if is_icloud_alias => Err(fault(
+            "OmniMail 中未找到已配置 Cookie 且有效的 iCloud 账号，请先在 OmniMail 中连接",
         )),
         Some("icloud_missing") => Err(fault(
             "OmniMail 中未找到可用的 iCloud 账号（Cookie 或应用专用密码），请先在 OmniMail 中连接",

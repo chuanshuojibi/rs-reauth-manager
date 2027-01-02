@@ -141,6 +141,8 @@ pub struct Settings {
     omni_mail_timeout_seconds: Option<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     auto_import_after_change: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_mode: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -152,6 +154,15 @@ struct SettingsPatch {
     omni_mail_timeout_seconds: Option<u8>,
     #[serde(default)]
     auto_import_after_change: Option<bool>,
+    #[serde(default)]
+    target_mode: Option<String>,
+}
+fn normalize_target_mode(value: &str) -> Result<Option<String>, PluginFault> {
+    match value.trim() {
+        "" | "suffix" => Ok(None),
+        "icloud" => Ok(Some("icloud".into())),
+        _ => Err(fault("换绑目标模式无效")),
+    }
 }
 pub(crate) fn normalize_suffix(value: &str) -> Result<String, PluginFault> {
     let suffix = value
@@ -219,6 +230,10 @@ pub async fn settings(host: &HostClient, payload: Option<&[u8]>) -> Result<Value
         auto_import_after_change: patch
             .auto_import_after_change
             .unwrap_or(saved.auto_import_after_change),
+        target_mode: match patch.target_mode {
+            None => saved.target_mode,
+            Some(mode) => normalize_target_mode(&mode)?,
+        },
     };
     if let Some(seconds) = request.omni_mail_timeout_seconds {
         crate::omnimail::validate_timeout(seconds)?;
@@ -320,7 +335,19 @@ fn valid_email(value: &str) -> bool {
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 async fn verify_target(host: &HostClient, email: &str, new_email: &str) -> Result<(), PluginFault> {
-    let suffix = normalize_suffix(&load_settings(host).await?.0.email_suffix)?;
+    let settings = load_settings(host).await?.0;
+    if settings.target_mode.as_deref() == Some("icloud") {
+        if !is_icloud_email(new_email) {
+            return Err(fault(
+                "当前一键换绑模式为 iCloud 随机隐藏邮箱，新邮箱必须为 @icloud.com 地址",
+            ));
+        }
+        if email.eq_ignore_ascii_case(new_email) {
+            return Err(fault("新邮箱不能与原邮箱相同"));
+        }
+        return Ok(());
+    }
+    let suffix = normalize_suffix(&settings.email_suffix)?;
     if suffix.is_empty() {
         return Err(fault("请先在一键换绑配置中保存邮箱后缀"));
     }

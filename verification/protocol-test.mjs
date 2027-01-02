@@ -1228,6 +1228,10 @@ try {
   assert.equal(autoSource.email, autoChange.newEmail)
   assert.ok(emailRecord(autoChange.requestId).logs.some(l => l.message.includes('已自动发起新邮箱登录')))
   assert.equal((await request('email-settings', { emailSuffix: 'bb.com', autoImportAfterChange: false })).value.autoImportAfterChange, undefined)
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', targetMode: 'invalid' })).status, 400)
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', targetMode: 'icloud' })).value.targetMode, 'icloud')
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com' })).value.targetMode, 'icloud')
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', targetMode: 'suffix' })).value.targetMode, undefined)
   check('Auto-login after bound email change automatically imports with the new email and syncs OmniMail host on authorization')
   check('Account dialog enforces the configured target and exact original proxy or direct route, with confirmation-time checks')
   const platformEmail = { ...emailBody('email_platform'), proxyUrl: '', outboundProxyId: 'proxy_default' }
