@@ -44,10 +44,11 @@ async function load() {
   error.value = ''
   try {
     const settings = await api.emailSettings()
-    address.value = settings.omniMailHost ? `https://${settings.omniMailHost}/api` : ''
     domain.value = settings.emailSuffix
     seconds.value = String(settings.omniMailTimeoutSeconds ?? 5)
     site.value = await api.mailSite()
+    const resolvedHost = settings.omniMailHost || site.value
+    address.value = resolvedHost ? `https://${resolvedHost}/api` : ''
     ready.value = true
   } catch (e) { error.value = (e as Error).message }
   finally { pending.value = '' }
@@ -73,6 +74,9 @@ async function execute(action: 'save' | 'test' | 'domains') {
     const timeout = Number(seconds.value)
     if (!Number.isInteger(timeout) || timeout < 2 || timeout > 10) throw new Error('超时请填写 2 至 10 之间的整数')
     if (action === 'save') {
+      if (!host && site.value) {
+        throw new Error(`当前已授权 ${site.value}，请填写 API 地址后再保存（或先解除授权）`)
+      }
       clearSecrets()
       const settings = await api.saveEmailSettings(normalizeEmailSuffix(domain.value), host, timeout)
       domain.value = settings.emailSuffix

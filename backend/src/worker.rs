@@ -475,7 +475,7 @@ impl Runtime {
                                 "session" => "建立登录会话",
                                 "login" => "进入协议登录流程",
                                 "mfa" => "生成并提交 2FA 动态码",
-                                "reauth_email_code" => "等待手动输入账号邮箱收到的验证码",
+                                "reauth_email_code" => "等待账号邮箱验证码",
                                 "import_phone" if data.phone_attempt > 0 => {
                                     "短信发送失败，等待重新填写手机号"
                                 }

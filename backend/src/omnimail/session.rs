@@ -179,7 +179,57 @@ enum Operation {
     Code {
         #[serde(rename = "requestId")]
         request_id: String,
+        #[serde(default)]
+        kind: Option<String>,
     },
+}
+
+async fn reauth_mail_target(
+    host: &HostClient,
+    request_id: &str,
+    site: &str,
+) -> Result<(String, u64, u8), PluginFault> {
+    let queue = crate::host::load(host).await?.0;
+    if !queue.enabled {
+        return Err(fault("插件已关闭"));
+    }
+    let job = queue
+        .jobs
+        .iter()
+        .find(|j| {
+            j.request_id == request_id && j.status == "running" && j.step == "reauth_email_code"
+        })
+        .ok_or_else(|| fault("当前重新授权任务无需邮箱验证码"))?;
+    let (configured_site, suffix, timeout) = crate::email_change::mail_settings_info(host).await?;
+    let detail = crate::account_detail(host, &job.account_id).await?;
+    let email = detail["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fault("未读取到原账号邮箱"))?
+        .to_owned();
+    let domain_ok = crate::email_change::is_icloud_email(&email)
+        || email
+            .rsplit_once('@')
+            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(&suffix));
+    if configured_site.as_deref() != Some(site) || !domain_ok {
+        return Err(fault("OmniMail 授权站点或收件域名与该账号邮箱不符"));
+    }
+    Ok((email, job.started_at.unwrap_or_else(crate::host::now), timeout))
+}
+
+async fn resolve_target(
+    manager: &Arc<Mutex<Manager>>,
+    host: &HostClient,
+    request_id: &str,
+    kind: Option<&str>,
+    site: &str,
+) -> Result<(String, u64, u8), PluginFault> {
+    if kind == Some("reauth") {
+        reauth_mail_target(host, request_id, site).await
+    } else {
+        crate::email_change::mail_target(&*manager.lock().await, host, request_id, site).await
+    }
 }
 
 pub(super) async fn handle(
@@ -190,17 +240,17 @@ pub(super) async fn handle(
         serde_json::from_slice(&call.payload).map_err(|_| fault("OmniMail 操作无效"))?;
     let host = &call.host;
     let mut session = load(host).await?;
-    let request_id = match op {
+    let (request_id, kind) = match op {
         Operation::Status => return Ok(json!({"site":session.site})),
         Operation::Forget => return session.forget(manager, host).await,
-        Operation::Code { request_id } => request_id,
+        Operation::Code { request_id, kind } => (request_id, kind),
     };
     let site = session.site.clone();
     if site.is_empty() {
         return Err(fault("请先在参数配置中登录 OmniMail 并保存授权"));
     }
     let (address, since, seconds) =
-        crate::email_change::mail_target(&*manager.lock().await, host, &request_id, &site).await?;
+        resolve_target(manager, host, &request_id, kind.as_deref(), &site).await?;
     let mut cached = ACCESS
         .lock()
         .await
@@ -232,7 +282,7 @@ pub(super) async fn handle(
             .as_str()
             .filter(|c| c.is_empty() || (c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit())))
             .ok_or_else(|| fault("OmniMail 验证码响应无效"))?;
-        crate::email_change::mail_target(&*manager.lock().await, host, &request_id, &site).await?;
+        resolve_target(manager, host, &request_id, kind.as_deref(), &site).await?;
         return Ok(json!({"code":code}));
     }
 }

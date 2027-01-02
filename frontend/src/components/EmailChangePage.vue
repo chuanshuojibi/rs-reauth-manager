@@ -178,6 +178,16 @@ async function refresh() {
   } catch (e) { if (!disposed && started === revision) syncError.value = (e as Error).message }
   finally { loading.value = false }
 }
+async function syncAuthorizedSite() {
+  if (busy.value || !authorizedMailSite.value) return
+  busy.value = true; error.value = ''; suffixMessage.value = ''
+  try {
+    const settings = await api.saveEmailSettings(savedSuffix.value, authorizedMailSite.value, undefined, autoImportAfterChange.value)
+    omniMailHost.value = settings.omniMailHost || authorizedMailSite.value
+    suffixMessage.value = `已同步 OmniMail 站点：https://${omniMailHost.value}`
+  } catch (e) { error.value = (e as Error).message }
+  finally { busy.value = false }
+}
 async function saveSuffix() {
   if (busy.value || !settingsLoaded.value) return
   busy.value = true; error.value = ''; suffixMessage.value = ''
@@ -399,7 +409,12 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
         <div class="settings-fields">
           <p class="muted">保存后缀后，从账号重新授权页点击“换绑”可自动生成目标地址并使用原账号备注登录，输入新邮箱验证码完成换绑后，可在弹窗中确认导入</p>
           <p v-if="omniMailHost" class="muted">OmniMail 站点　https://{{ omniMailHost }}（在参数配置中修改）</p>
-          <Notice v-else-if="authorizedMailSite" tone="warning">已授权 OmniMail（{{ authorizedMailSite }}），但尚未保存站点配置，请到“参数配置”点击“保存邮箱配置”</Notice>
+          <Notice v-else-if="authorizedMailSite" tone="warning">
+            <div class="form-actions">
+              <span>已授权 OmniMail（{{ authorizedMailSite }}），但尚未保存站点配置</span>
+              <ZButton size="small" :disabled="busy" @click="syncAuthorizedSite">立即同步站点</ZButton>
+            </div>
+          </Notice>
           <label class="field-label">换绑后缀<ZInput v-model="suffix" :maxlength="254" :disabled="busy || !settingsLoaded" placeholder="例如 bb.com，留空可取消自动填写" aria-label="换绑邮箱后缀" /><small>保留原邮箱 @ 前的部分，自动生成新邮箱，生成后仍可手动修改</small></label>
           <label class="form-actions">
             <span>换绑成功后自动登录并同步配置</span>

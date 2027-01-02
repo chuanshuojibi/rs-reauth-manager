@@ -21,8 +21,8 @@ export const api = {
     const data = await request('POST', 'api/omnimail-session', { action: 'forget' })
     return isRecord(data) && data.revoked === true
   },
-  mailCode: async (requestId: string) => {
-    const data = await request('POST', 'api/omnimail-session', { action: 'code', requestId })
+  mailCode: async (requestId: string, kind?: 'email_change' | 'reauth') => {
+    const data = await request('POST', 'api/omnimail-session', { action: 'code', requestId, ...(kind ? { kind } : {}) })
     if (!isRecord(data) || typeof data.code !== 'string' || !/^(?:[0-9]{6})?$/.test(data.code))
       throw new Error('OmniMail 验证码响应无效')
     return data.code

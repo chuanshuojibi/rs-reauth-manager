@@ -1,3 +1,11 @@
+# v0.14.61
+
+接入 OmniMail 内置 iCloud IMAP 验证码读取（复用现有授权会话，无需在插件托管 Apple 凭据），并修复参数配置页空 API 地址保存问题。Linux x86_64，glibc 2.28+。
+
+- **iCloud 验证码自动读取（方案 1）**：`protocol/omnimail.py` 针对 `@icloud.com` / `@me.com` / `@mac.com` 自动调用 OmniMail `/api/icloud/accounts`、`/api/icloud/aliases`、`/api/icloud/inbox`（含 `folder=junk` 只读回退与 `uidValidity` 详情读取），支持主邮箱、`+alias` 与 Hide My Email 别名匹配。
+- **重登验证码也支持自动填入**：`api/omnimail-session` 的 `code` 操作支持可选 `kind: "reauth"`，在「账号重新授权」进入 `reauth_email_code` 阶段时自动轮询 OmniMail / iCloud 并填入 6 位验证码（失败可随时手动输入）。
+- **修复空 API 地址静默保存 bug**：「参数配置 → OmniMail 邮箱 API」读取配置时若已授权但未保存地址则自动回填，且禁止在已授权状态下以空地址保存；换绑页警告条新增「立即同步站点」按钮。
+
 # v0.14.60
 
 优化邮箱换绑 OmniMail 配置同步，并新增换绑成功后自动登录并同步配置开关。Linux x86_64，glibc 2.28+。

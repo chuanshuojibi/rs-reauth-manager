@@ -38,7 +38,36 @@ const emailCodeAccount = computed(() => accounts.value.find(account => account.i
 const emailCode = ref('')
 const emailCodeSending = ref(false)
 const emailCodeSentFor = ref('')
-watch(() => emailCodeJob.value?.requestId, () => { emailCode.value = '' })
+const reauthMailStatus = ref('')
+watch(() => enabled.value && emailCodeJob.value ? emailCodeJob.value.requestId : undefined, (id, _, cleanup) => {
+  emailCode.value = ''
+  reauthMailStatus.value = ''
+  if (!id) return
+  let cancelled = false
+  let retry: ReturnType<typeof setTimeout> | undefined
+  cleanup(() => { cancelled = true; clearTimeout(retry) })
+  const deadline = Date.now() + 120000
+  const stopped = () => cancelled || !!emailCode.value || emailCodeSending.value || emailCodeSentFor.value === id
+  async function readCode(requestId: string) {
+    if (stopped()) return
+    reauthMailStatus.value = '正在通过 OmniMail / iCloud 获取验证码，也可手动输入'
+    try {
+      const result = await api.mailCode(requestId, 'reauth')
+      if (stopped()) return
+      if (result) {
+        emailCode.value = result
+        reauthMailStatus.value = '已自动填入验证码，请核对后提交'
+      } else if (Date.now() >= deadline) {
+        reauthMailStatus.value = '暂未收到匹配的验证码，请手动输入'
+      } else {
+        retry = setTimeout(() => readCode(requestId), 5000)
+      }
+    } catch (e) {
+      if (!stopped()) reauthMailStatus.value = (e as Error).message + '，可手动输入验证码'
+    }
+  }
+  void readCode(id)
+})
 async function submitReauthEmailCode() {
   const job = emailCodeJob.value
   if (!job || emailCodeSending.value || emailCodeSentFor.value === job.requestId || !/^[0-9]{6}$/.test(emailCode.value)) return
@@ -98,6 +127,7 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
       <form class="toolbar" @submit.prevent="submitReauthEmailCode">
         <template v-if="emailCodeSentFor !== emailCodeJob.requestId">
           <label for="reauth-email-code">{{ emailCodeAccount?.email || emailCodeAccount?.name || emailCodeJob.accountId }} 需要邮箱验证码</label>
+          <span v-if="reauthMailStatus" class="muted" role="status">{{ reauthMailStatus }}</span>
           <ZInput id="reauth-email-code" v-model="emailCode" class="search" inputmode="numeric" autocomplete="one-time-code" :maxlength="6" aria-label="六位邮箱验证码" />
           <ZButton type="primary" native-type="submit" :loading="emailCodeSending" :disabled="emailCodeSending || !/^[0-9]{6}$/.test(emailCode)">提交验证码</ZButton>
         </template>

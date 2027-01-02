@@ -174,9 +174,15 @@ async fn run(manager: &Arc<Mutex<Manager>>, input: Value) -> Result<Value, Plugi
             fault("OmniMail 请求超时，请检查网络或调整超时")
         }
     };
+    let is_icloud_lookup = input
+        .get("mailbox")
+        .and_then(Value::as_str)
+        .is_some_and(crate::email_change::is_icloud_email);
     let budget = input["timeoutSeconds"].as_u64().ok_or_else(invalid)?
         * if password_login {
             3
+        } else if is_icloud_lookup {
+            4
         } else if input.get("mailbox").is_some() {
             2
         } else {
@@ -223,6 +229,9 @@ async fn run(manager: &Arc<Mutex<Manager>>, input: Value) -> Result<Value, Plugi
         Some("login") => Err(fault("OmniMail 登录失败，请检查邮箱、密码和 MFA 验证码")),
         Some("session") => Err(fault(
             "未能确认 OmniMail 会话已撤销，请在设备管理中核对并撤销本次登录",
+        )),
+        Some("icloud_missing") => Err(fault(
+            "OmniMail 中未找到已配置应用专用密码的 iCloud 账号，请先在 OmniMail 中连接",
         )),
         Some("timeout") => Err(timed_out()),
         Some("network") => Err(fault("无法连接 OmniMail，请检查域名和网络")),

@@ -7,9 +7,56 @@ import socket
 import ssl
 import sys
 import time
+from datetime import datetime, timezone
+from email.utils import parseaddr
 from urllib.parse import urlencode
 
 MAX_BYTES = 256 * 1024
+ICLOUD_DOMAINS = {"icloud.com", "me.com", "mac.com"}
+
+
+def is_icloud_email(address):
+    _, _, domain = str(address).lower().partition("@")
+    return domain in ICLOUD_DOMAINS
+
+
+def base_email(address):
+    local, sep, domain = str(address).lower().strip().partition("@")
+    if not sep:
+        return local
+    return local.split("+", 1)[0] + "@" + domain
+
+
+def extract_email(raw):
+    _, addr = parseaddr(str(raw or ""))
+    return addr.strip().lower()
+
+
+def parse_iso_seconds(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+def is_openai_verification(sender_addr, text):
+    return (
+        bool(re.fullmatch(r"[^@\s]+@(?:[a-z0-9-]+\.)*openai\.com", sender_addr))
+        and bool(re.search(r"\b(?:code|verify|verification)\b|验证码|驗證碼", text, re.I))
+    )
+
+
+def unique_code(text):
+    codes = set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", str(text or "")))
+    return codes.pop() if len(codes) == 1 else ""
 
 
 def valid_name(value):
@@ -128,8 +175,103 @@ def password_domains(params):
             except (RequestError, OSError, http.client.HTTPException, ValueError, RecursionError):
                 raise RequestError("session") from None
 
+def icloud_code_from_folder(params, token, account_id, address, since, folder):
+    query_params = {"accountId": account_id, "alias": address, "limit": 20, "days": 1}
+    if folder == "junk":
+        query_params["folder"] = "junk"
+    data = request(params, "/api/icloud/inbox?" + urlencode(query_params), token=token)
+    rows = data.get("messages")
+    if not isinstance(rows, list):
+        return ""
+    uid_validity = data.get("uidValidity") if folder == "junk" else None
+    now_sec = int(time.time()) + 30
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sender = extract_email(row.get("from"))
+        to_raw = str(row.get("to") or "").lower()
+        msg_sec = parse_iso_seconds(row.get("date"))
+        if address not in to_raw or msg_sec is None or not since <= msg_sec <= now_sec:
+            continue
+        text = str(row.get("subject", "")) + " " + str(row.get("preview", ""))
+        if not is_openai_verification(sender, text):
+            continue
+        code = unique_code(text)
+        uid = str(row.get("id", ""))
+        if not code and re.fullmatch(r"[1-9][0-9]{0,9}", uid):
+            detail_params = {"accountId": account_id}
+            if folder == "junk":
+                if type(uid_validity) is not int or uid_validity < 1:
+                    continue
+                detail_params["folder"] = "junk"
+                detail_params["uidValidity"] = uid_validity
+            detail = request(params, f"/api/icloud/inbox/{uid}?" + urlencode(detail_params), token=token).get("message")
+            if isinstance(detail, dict) and address in str(detail.get("to") or "").lower():
+                code = unique_code(detail.get("body") or detail.get("text") or "")
+        if code:
+            return code
+    return ""
+
+
+def icloud_code(params, token):
+    address = params["mailbox"].lower().strip()
+    target_base = base_email(address)
+    since = max(params["since"] // 1000, int(time.time()) - 600)
+    accounts_resp = request(params, "/api/icloud/accounts", token=token)
+    raw_accounts = accounts_resp.get("accounts")
+    if not isinstance(raw_accounts, list):
+        raise ValueError()
+    eligible = [
+        a for a in raw_accounts
+        if isinstance(a, dict)
+        and a.get("hasAppPassword") is True
+        and a.get("status") == "active"
+        and isinstance(a.get("id"), str)
+        and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", a["id"])
+    ]
+    if not eligible:
+        raise RequestError("icloud_missing")
+    matched = [
+        a["id"] for a in eligible
+        if base_email(a.get("icloudEmail", "")) == target_base
+        or base_email(a.get("realEmail", "")) == target_base
+    ]
+    if not matched:
+        for account in eligible:
+            try:
+                aliases_resp = request(
+                    params,
+                    "/api/icloud/aliases?" + urlencode({"accountId": account["id"]}),
+                    token=token,
+                )
+            except (RequestError, OSError, http.client.HTTPException, ValueError, RecursionError):
+                continue
+            aliases = aliases_resp.get("aliases")
+            if isinstance(aliases, list) and any(
+                isinstance(item, dict) and str(item.get("email") or "").strip().lower() == address
+                for item in aliases
+            ):
+                matched.append(account["id"])
+                break
+    if not matched and len(eligible) == 1:
+        matched = [eligible[0]["id"]]
+    for account_id in matched:
+        for folder in ("inbox", "junk"):
+            try:
+                code = icloud_code_from_folder(params, token, account_id, address, since, folder)
+            except RequestError as err:
+                if folder == "junk" and err.result.get("status") in (400, 404, 409):
+                    continue
+                raise
+            if code:
+                return {"code": code}
+    return {"code": ""}
+
+
 def inbox_code(params, token):
     address = params["mailbox"].lower()
+    if is_icloud_email(address):
+        return icloud_code(params, token)
     since = max(params["since"] // 1000, int(time.time()) - 600)
     query = urlencode({"folder": "inbox", "mailbox": address, "limit": 30})
     rows = request(params, "/api/messages?" + query, token=token)["messages"]
@@ -139,20 +281,19 @@ def inbox_code(params, token):
         if not isinstance(row, dict) or not isinstance(row.get("senderAddress"), str):
             continue
         if (str(row.get("mailboxAddress")).lower() != address
-                or not re.fullmatch(r"[^@\s]+@(?:[a-z0-9-]+\.)*openai\.com", row["senderAddress"].lower())
                 or type(row.get("date")) is not int
                 or not since <= row["date"] // 1000 <= int(time.time()) + 30):
             continue
         text = str(row.get("subject", "")) + " " + str(row.get("preview", ""))
-        if not re.search(r"\b(?:code|verify|verification)\b|验证码|驗證碼", text, re.I):
+        if not is_openai_verification(row["senderAddress"].lower(), text):
             continue
-        codes = set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", text))
-        if not codes and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", str(row.get("id", ""))):
+        code = unique_code(text)
+        if not code and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", str(row.get("id", ""))):
             detail = request(params, "/api/messages/" + str(row["id"]), token=token)["message"]
             if str(detail.get("mailboxAddress")).lower() != address:
                 raise ValueError()
-            codes.update(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", detail.get("text", "")))
-        return {"code": codes.pop() if len(codes) == 1 else ""}
+            code = unique_code(detail.get("text", ""))
+        return {"code": code}
     return {"code": ""}
 
 

@@ -621,6 +621,26 @@ struct Action {
     #[serde(default)]
     code: String,
 }
+pub(crate) fn is_icloud_email(address: &str) -> bool {
+    address
+        .rsplit_once('@')
+        .is_some_and(|(_, domain)| {
+            matches!(
+                domain.trim().to_ascii_lowercase().as_str(),
+                "icloud.com" | "me.com" | "mac.com"
+            )
+        })
+}
+pub(crate) async fn mail_settings_info(
+    host: &HostClient,
+) -> Result<(Option<String>, String, u8), PluginFault> {
+    let (settings, _) = load_settings(host).await?;
+    Ok((
+        settings.omni_mail_host,
+        settings.email_suffix,
+        settings.omni_mail_timeout_seconds.unwrap_or(5),
+    ))
+}
 pub async fn mail_target(
     manager: &Manager,
     host: &HostClient,
@@ -641,12 +661,12 @@ pub async fn mail_target(
         .iter()
         .find(|r| r.request_id == id && r.status == "running" && r.step == "email_code")
         .ok_or_else(|| fault("当前换绑会话无需验证码"))?;
-    if settings.omni_mail_host.as_deref() != Some(site)
-        || !record
+    let domain_ok = is_icloud_email(&record.new_email)
+        || record
             .new_email
             .rsplit_once('@')
-            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(&settings.email_suffix))
-    {
+            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(&settings.email_suffix));
+    if settings.omni_mail_host.as_deref() != Some(site) || !domain_ok {
         return Err(fault("OmniMail 授权站点或收件域名与换绑配置不符"));
     }
     Ok((
