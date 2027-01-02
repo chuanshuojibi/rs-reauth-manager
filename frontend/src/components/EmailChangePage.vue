@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZCard } from '@codex-proxy/ui/card'
+import { ZCheckbox } from '@codex-proxy/ui/checkbox'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZTextarea } from '@codex-proxy/ui/textarea'
 import { ZSelect } from '@codex-proxy/ui/select'
@@ -13,7 +14,7 @@ import ChangedEmailImport from './ChangedEmailImport.vue'
 import Notice from './Notice.vue'
 import ProxyAuthFields from './ProxyAuthFields.vue'
 import { api } from '../api'
-import type { Account, EmailChangeRecord, Job, ImportProxy } from '../types'
+import type { Account, AccountGroup, EmailChangeRecord, Job, ImportProxy } from '../types'
 import { requestId } from '../utilities/requestId'
 import { parseImportCredentials } from '../utilities/importCredentials'
 import { displayTime, isActive, planLabel } from '../format'
@@ -27,6 +28,8 @@ const authorizedMailSite = ref('')
 const autoImportAfterChange = ref(false)
 const autoSubmitCode = ref(true)
 const autoSubmittedFor = ref('')
+const defaultImportGroupIds = ref<string[]>([])
+const groups = ref<AccountGroup[]>([])
 const configPanel = ref<HTMLElement | null>(null)
 const email = ref(props.sourceAccount?.email || ''), password = ref(''), secret = ref(''), newEmail = ref(''), proxy = ref(''), code = ref('')
 const proxies = ref<ImportProxy[]>([]), proxyMode = ref(''), optionsLoaded = ref(false)
@@ -182,11 +185,14 @@ async function refresh() {
       omniMailHost.value = settings.omniMailHost || ''
       autoImportAfterChange.value = !!settings.autoImportAfterChange
       autoSubmitCode.value = settings.autoSubmitCode !== false
+      defaultImportGroupIds.value = settings.defaultImportGroupIds ? [...settings.defaultImportGroupIds] : []
       authorizedMailSite.value = site
       settingsLoaded.value = true
     }
     if (!props.sourceAccount && !optionsLoaded.value) {
-      proxies.value = (await api.options()).proxies
+      const opts = await api.options()
+      proxies.value = opts.proxies
+      groups.value = opts.groups
       optionsLoaded.value = true
     }
     if (disposed) return
@@ -261,6 +267,23 @@ async function toggleAutoSubmitCode(value: boolean) {
     suffixMessage.value = value ? '已开启：自动获取验证码后立即提交确认' : '已关闭：自动填入验证码后需手动确认'
   } catch (e) {
     autoSubmitCode.value = prev
+    error.value = (e as Error).message
+  } finally { busy.value = false }
+}
+async function toggleDefaultGroup(groupId: string, checked: boolean) {
+  if (busy.value || !settingsLoaded.value) return
+  const prev = [...defaultImportGroupIds.value]
+  const next = checked
+    ? [...new Set([...prev, groupId])]
+    : prev.filter(id => id !== groupId)
+  defaultImportGroupIds.value = next
+  busy.value = true; error.value = ''; suffixMessage.value = ''
+  try {
+    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, autoImportAfterChange.value, savedTargetMode.value, autoSubmitCode.value, next)
+    defaultImportGroupIds.value = settings.defaultImportGroupIds ? [...settings.defaultImportGroupIds] : []
+    suffixMessage.value = defaultImportGroupIds.value.length ? `已保存新导入默认分组（${defaultImportGroupIds.value.length} 个）` : '已清空新导入默认分组'
+  } catch (e) {
+    defaultImportGroupIds.value = prev
     error.value = (e as Error).message
   } finally { busy.value = false }
 }
@@ -505,7 +528,15 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
             <span>换绑成功后自动登录并同步配置</span>
             <ZSwitch :model-value="autoImportAfterChange" :disabled="busy || !settingsLoaded" aria-label="换绑成功后自动登录并同步配置" @update:model-value="toggleAutoImport" />
           </label>
-          <small class="muted">换绑成功后自动使用新邮箱登录并同步原账号配置（手动换绑页发起时，若 CPR 中存在唯一匹配邮箱且备注有效也会自动关联并登录）。</small>
+          <small class="muted">原邮箱已在 CPR 登录（唯一匹配且备注有效）时自动更新并沿用原配置；原邮箱未在 CPR 登录时自动按所选默认分组新导入。</small>
+          <div v-if="autoImportAfterChange" class="settings-fields">
+            <span class="field-label">新导入默认分组（原邮箱未登录 CPR 时使用）</span>
+            <p v-if="!optionsLoaded" class="muted">正在读取分组列表…</p>
+            <p v-else-if="!groups.length" class="muted">暂无可用分组，新导入账号将保持未分组</p>
+            <div v-else class="form-actions" style="flex-wrap: wrap">
+              <ZCheckbox v-for="g in groups" :key="g.id" :model-value="defaultImportGroupIds.includes(g.id)" :disabled="busy || !settingsLoaded" :label="g.name" @update:model-value="checked => toggleDefaultGroup(g.id, !!checked)" />
+            </div>
+          </div>
           <Notice v-if="suffixMessage" tone="success" role="status">{{ suffixMessage }}</Notice>
         </div>
       </ZCard>

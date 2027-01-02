@@ -76,6 +76,32 @@ pub struct Pending {
     pub worker: Worker,
     credentials: String,
     proxy_snapshot: Value,
+    manual_import: Option<ManualImport>,
+}
+struct ManualImport {
+    password: String,
+    totp_secret: String,
+    outbound_proxy_id: String,
+    login_proxy_url: String,
+}
+pub enum AutoImport {
+    Linked(String),
+    Manual {
+        change_id: String,
+        email: String,
+        password: String,
+        totp_secret: String,
+        outbound_proxy_id: String,
+        login_proxy_url: String,
+        group_ids: Vec<String>,
+    },
+}
+impl AutoImport {
+    pub fn change_id(&self) -> &str {
+        match self {
+            Self::Linked(id) | Self::Manual { change_id: id, .. } => id,
+        }
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct History {
@@ -145,6 +171,8 @@ pub struct Settings {
     target_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_submit_code: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    default_import_group_ids: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -160,6 +188,21 @@ struct SettingsPatch {
     target_mode: Option<String>,
     #[serde(default)]
     auto_submit_code: Option<bool>,
+    #[serde(default)]
+    default_import_group_ids: Option<Vec<String>>,
+}
+fn normalize_group_ids(ids: Vec<String>) -> Result<Vec<String>, PluginFault> {
+    if ids.len() > 100
+        || ids
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 128 || s.chars().any(char::is_control))
+    {
+        return Err(fault("默认导入分组参数无效"));
+    }
+    let mut out: Vec<String> = ids.into_iter().map(|s| s.trim().to_owned()).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 fn normalize_target_mode(value: &str) -> Result<Option<String>, PluginFault> {
     match value.trim() {
@@ -243,6 +286,10 @@ pub async fn settings(host: &HostClient, payload: Option<&[u8]>) -> Result<Value
             None => saved.auto_submit_code,
             Some(false) => Some(false),
             Some(true) => None,
+        },
+        default_import_group_ids: match patch.default_import_group_ids {
+            None => saved.default_import_group_ids,
+            Some(ids) => normalize_group_ids(ids)?,
         },
     };
     if let Some(seconds) = request.omni_mail_timeout_seconds {
@@ -474,6 +521,7 @@ pub async fn begin(
         return Err(fault("登录资料过长"));
     }
     manager.runtime.prepare().await?;
+    let is_manual = request.source_account.is_none();
     records.push(Record {
         source_account_id: request.source_account.map(|source| source.id),
         request_id: request.request_id.clone(),
@@ -489,6 +537,16 @@ pub async fn begin(
         )],
     });
     save(host, &records, version).await?;
+    let manual_import = if is_manual {
+        Some(ManualImport {
+            password: request.password.clone(),
+            totp_secret: request.totp_secret.clone(),
+            outbound_proxy_id: request.outbound_proxy_id.clone(),
+            login_proxy_url: request.proxy_url.clone(),
+        })
+    } else {
+        None
+    };
     let worker = manager.runtime.start(json!({"mode":"change_email","email":request.email,"notes":format!("{}----{}----{}",request.email,request.password,request.totp_secret),"newEmail":request.new_email}), proxy, String::new(), Value::Null, request.request_id).await;
     match worker {
         Ok(worker) => {
@@ -496,6 +554,7 @@ pub async fn begin(
                 worker,
                 credentials,
                 proxy_snapshot,
+                manual_import,
             })
         }
         Err(error) => {
@@ -517,7 +576,7 @@ pub async fn tick(
     manager: &mut Manager,
     host: &HostClient,
     advance: bool,
-) -> Result<Option<String>, PluginFault> {
+) -> Result<Option<AutoImport>, PluginFault> {
     let Some(pending) = manager.email_change.as_mut() else {
         return Ok(None);
     };
@@ -626,6 +685,7 @@ pub async fn tick(
         Some((
             record.request_id.clone(),
             record.email.clone(),
+            record.new_email.clone(),
             record.source_account_id.is_some(),
         ))
     } else {
@@ -642,50 +702,52 @@ pub async fn tick(
     {
         save(host, &records, version).await?;
     }
-    if ended {
-        manager.email_change.take();
-    }
-    if let Some((change_id, old_email, has_source)) = auto_import_id.take()
-        && load_settings(host).await?.0.auto_import_after_change
-    {
-        if has_source {
-            return Ok(Some(change_id));
+    let manual_ctx = if ended {
+        manager.email_change.take().and_then(|p| p.manual_import)
+    } else {
+        None
+    };
+    if let Some((change_id, old_email, new_email, has_source)) = auto_import_id.take() {
+        let saved_settings = load_settings(host).await?.0;
+        if !saved_settings.auto_import_after_change {
+            return Ok(None);
         }
-        // 手动换绑页发起时，尝试在 CPR 中按原邮箱唯一匹配并自动关联
+        if has_source {
+            return Ok(Some(AutoImport::Linked(change_id)));
+        }
+        // 原邮箱在 CPR 中已登录则更新原账号，未登录则按默认分组新导入
         let matched = match crate::rows(host).await {
-            Ok(data) => data["accounts"].as_array().and_then(|items| {
-                let hits: Vec<&Value> = items
+            Ok(data) => data["accounts"].as_array().map(|items| {
+                items
                     .iter()
                     .filter(|a| {
                         a["email"]
                             .as_str()
                             .is_some_and(|e| e.eq_ignore_ascii_case(&old_email))
                     })
-                    .collect();
-                if hits.len() == 1 {
-                    let a = hits[0];
-                    let id = a["id"].as_str()?;
-                    let valid = a["notesValid"].as_bool().unwrap_or(false);
-                    Some((id.to_owned(), valid))
-                } else {
-                    None
-                }
+                    .filter_map(|a| {
+                        Some((
+                            a["id"].as_str()?.to_owned(),
+                            a["notesValid"].as_bool().unwrap_or(false),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
             }),
             Err(_) => None,
         };
-        match matched {
-            Some((id, true)) => {
+        match matched.as_deref() {
+            Some([(id, true)]) => {
                 let (mut records, version) = load(host).await?;
                 if let Some(rec) = records.iter_mut().find(|r| r.request_id == change_id) {
-                    rec.source_account_id = Some(id);
+                    rec.source_account_id = Some(id.clone());
                     rec.logs.push(crate::diagnostics::lifecycle(
-                        "已按原邮箱唯一匹配到 CPR 账号，准备自动登录并同步配置",
+                        "原邮箱已在 CPR 登录，准备自动更新并同步原账号配置",
                     ));
                     save(host, &records, version).await?;
-                    return Ok(Some(change_id));
+                    return Ok(Some(AutoImport::Linked(change_id)));
                 }
             }
-            Some((_, false)) => {
+            Some([(_, false)]) => {
                 let _ = append_log(
                     host,
                     &change_id,
@@ -693,11 +755,38 @@ pub async fn tick(
                 )
                 .await;
             }
-            None => {
+            Some(hits) if hits.len() > 1 => {
                 let _ = append_log(
                     host,
                     &change_id,
-                    "换绑成功：未在 CPR 中找到唯一匹配的原账号，未自动登录，请到「账号导入」使用已保存的新资料导入",
+                    "换绑成功：CPR 中存在多个同邮箱账号，为避免误覆盖未自动登录，请手动确认导入",
+                )
+                .await;
+            }
+            Some([]) => {
+                if let Some(ctx) = manual_ctx {
+                    return Ok(Some(AutoImport::Manual {
+                        change_id,
+                        email: new_email,
+                        password: ctx.password,
+                        totp_secret: ctx.totp_secret,
+                        outbound_proxy_id: ctx.outbound_proxy_id,
+                        login_proxy_url: ctx.login_proxy_url,
+                        group_ids: saved_settings.default_import_group_ids,
+                    }));
+                }
+                let _ = append_log(
+                    host,
+                    &change_id,
+                    "换绑成功，原邮箱未在 CPR 登录，但会话上下文已释放，请到「账号导入」使用已保存的新资料导入",
+                )
+                .await;
+            }
+            _ => {
+                let _ = append_log(
+                    host,
+                    &change_id,
+                    "换绑成功，读取 CPR 账号列表失败，未自动登录，请手动确认导入",
                 )
                 .await;
             }

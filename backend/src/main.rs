@@ -585,11 +585,12 @@ impl Manager {
     async fn maybe_auto_import(
         &mut self,
         host: &HostClient,
-        auto_import_id: Option<String>,
+        auto_import: Option<email_change::AutoImport>,
     ) -> Result<bool, PluginFault> {
-        let Some(change_id) = auto_import_id else {
+        let Some(auto_import) = auto_import else {
             return Ok(false);
         };
+        let change_id = auto_import.change_id().to_owned();
         let (queue, version) = host::load(host).await?;
         if !queue.enabled {
             let _ = email_change::append_log(
@@ -600,20 +601,69 @@ impl Manager {
             .await;
             return Ok(false);
         }
-        let payload = serde_json::to_vec(&json!({
-            "requestId": uuid::Uuid::new_v4().to_string(),
-            "changeRequestId": change_id,
-        }))
-        .map_err(|_| fault("自动登录请求编码失败"))?;
+        let (payload, ok_note) = match auto_import {
+            email_change::AutoImport::Linked(id) => (
+                serde_json::to_vec(&json!({
+                    "requestId": uuid::Uuid::new_v4().to_string(),
+                    "changeRequestId": id,
+                }))
+                .map_err(|_| fault("自动登录请求编码失败"))?,
+                "已自动发起新邮箱登录并同步原账号配置".to_owned(),
+            ),
+            email_change::AutoImport::Manual {
+                email,
+                password,
+                totp_secret,
+                outbound_proxy_id,
+                login_proxy_url,
+                group_ids,
+                ..
+            } => {
+                const DEFAULT_MODELS: &[&str] = &[
+                    "gpt-6.2-sol",
+                    "gpt-6.1-sol",
+                    "gpt-5.6-sol",
+                    "gpt-6.3-astra",
+                    "gpt-6.2-astra",
+                    "gpt-6-astra",
+                    "gpt-5.6-terra",
+                    "gpt-6.1-terra",
+                    "gpt-6-sol",
+                    "codex-auto-review",
+                ];
+                let count = group_ids.len();
+                let body = json!({
+                    "requestId": uuid::Uuid::new_v4().to_string(),
+                    "email": email,
+                    "password": password,
+                    "totpSecret": totp_secret,
+                    "name": email,
+                    "workspaceId": "",
+                    "transport": "prefer_websocket",
+                    "outboundProxyId": outbound_proxy_id,
+                    "loginProxyUrl": login_proxy_url,
+                    "saveLoginNotes": true,
+                    "settings": {
+                        "notes": "",
+                        "enabled": true,
+                        "concurrencyLimit": null,
+                        "weight": 5,
+                        "modelAccess": { "mode": "allowlist", "models": DEFAULT_MODELS },
+                        "groupIds": group_ids,
+                    }
+                });
+                (
+                    serde_json::to_vec(&body).map_err(|_| fault("自动导入请求编码失败"))?,
+                    format!("原邮箱未在 CPR 登录，已自动新导入账号（分组 {count} 个）"),
+                )
+            }
+        };
         let note = if self.worker.is_some() || queue.jobs.iter().any(Job::active) {
-            "换绑成功，当前有其他任务执行中，请完成后手动点击「确认导入并同步配置」".to_owned()
+            "换绑成功，当前有其他任务执行中，请完成后手动导入或点击「确认导入并同步配置」".to_owned()
         } else {
             match importing::submit(self, host, &payload, queue, version).await {
-                Ok(_) => "已自动发起新邮箱登录并同步原账号配置".to_owned(),
-                Err(e) => format!(
-                    "换绑成功，但自动登录未启动：{}，请手动点击「确认导入并同步配置」",
-                    e.message
-                ),
+                Ok(_) => ok_note,
+                Err(e) => format!("换绑成功，但自动登录未启动：{}，请手动导入", e.message),
             }
         };
         let _ = email_change::append_log(host, &change_id, &note).await;

@@ -1235,6 +1235,8 @@ try {
   assert.equal((await request('email-settings', { emailSuffix: 'bb.com', autoSubmitCode: false })).value.autoSubmitCode, false)
   assert.equal((await request('email-settings', { emailSuffix: 'bb.com' })).value.autoSubmitCode, false)
   assert.equal((await request('email-settings', { emailSuffix: 'bb.com', autoSubmitCode: true })).value.autoSubmitCode, undefined)
+  assert.deepEqual((await request('email-settings', { emailSuffix: 'bb.com', defaultImportGroupIds: ['g2', 'g1', 'g1'] })).value.defaultImportGroupIds, ['g1', 'g2'])
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', defaultImportGroupIds: [] })).value.defaultImportGroupIds, undefined)
   check('Auto-login after bound email change automatically imports with the new email and syncs OmniMail host on authorization')
   check('Account dialog enforces the configured target and exact original proxy or direct route, with confirmation-time checks')
   const platformEmail = { ...emailBody('email_platform'), proxyUrl: '', outboundProxyId: 'proxy_default' }
