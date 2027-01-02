@@ -204,9 +204,9 @@ async function callback(meta, payload) {
     else if (url.pathname === '/api/admin/accounts/oauth/complete' && importFlows.has(data.flowId)) {
       assert.equal(data.provider, 'openai'); assert.equal(data.settings.enabled, false); completes.push(structuredClone(data))
       if (importCompleteFailure) { status = 502; code = 50201; dataReply = null }
-      else if (importFlows.get(data.flowId).name === 'email_platform_source_merge@bb.com') {
+      else if (['email_platform_source_merge@bb.com', 'email_platform_source_auto@bb.com'].includes(importFlows.get(data.flowId).name)) {
         // CPR upserts on (provider, upstream user, upstream workspace) before the plugin reads the result.
-        const a = accounts.find(a => a.id === 'email_platform_source_merge')
+        const a = accounts.find(a => a.id === importFlows.get(data.flowId).name.replace('@bb.com', ''))
         assert.equal(data.settings.notes, null)
         assert.deepEqual(data.settings.groupIds, a.groups.map(g => g.id))
         for (const field of ['platformIcon', 'weight', 'concurrencyLimit', 'modelAccess']) {
@@ -1049,7 +1049,10 @@ try {
   assert.ok(!JSON.stringify(persisted).includes('om_at_fixture'))
   check('OmniMail checks use temporary credentials, validate timeouts and preserve settings on suffix updates')
 
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', omniMailHost: '' })).status, 200)
   assert.deepEqual((await request('omnimail-check', { ...probe, login: mailLogin, remember: true })).value, { domains: ['example.com'] })
+  assert.equal((await request('email-settings')).value.omniMailHost, 'mail.example')
+  assert.equal((await request('email-settings')).value.omniMailTimeoutSeconds, 6)
   const savedSession = records.get('omnimail-session')
   assert.doesNotMatch(JSON.stringify(savedSession), /om_at_|om_rt_|mail password|123456/)
   await stop(); await start()
@@ -1203,6 +1206,29 @@ try {
   await emailWait(directChange.requestId, r => r.step === 'email_code')
   assert.equal(proxyCalls.length, callsBeforeDirect)
   await request('email-cancel', { requestId: directChange.requestId })
+  const autoSource = proxyAccount('email_platform_source_auto')
+  Object.assign(autoSource, { name: autoSource.email, userId: 'same-user', platformIcon: 'icon', weight: 19, concurrencyLimit: 2,
+    modelAccess: { mode: 'all', models: [] }, quotaSettings: {}, autoUseQuotaCredits: false })
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', autoImportAfterChange: true })).value.autoImportAfterChange, true)
+  const autoChange = { ...emailBody(autoSource.id), proxyUrl: '', sourceAccount: { id: autoSource.id, endpoint: autoSource.outboundProxyEndpoint }, newEmail: autoSource.id + '@bb.com' }
+  assert.equal((await request('email-begin', autoChange)).status, 200)
+  await emailWait(autoChange.requestId, r => r.step === 'email_code')
+  assert.equal((await request('email-code', { requestId: autoChange.requestId, code: '445566' })).status, 200)
+  await emailWait(autoChange.requestId, r => r.status === 'success')
+  const autoJob = await (async () => {
+    for (let i = 0; i < 80; i++) {
+      await tick()
+      const found = records.get('queue').value.jobs.find(j => j.kind === 'import' && j.changeRequestId === autoChange.requestId)
+      if (found && ['success', 'failed', 'review', 'interrupted', 'cancelled'].includes(found.status)) return found
+      await sleep(25)
+    }
+    throw new Error('Auto-import job after email change did not finish')
+  })()
+  assert.equal(autoJob.status, 'success', autoJob.message)
+  assert.equal(autoSource.email, autoChange.newEmail)
+  assert.ok(emailRecord(autoChange.requestId).logs.some(l => l.message.includes('已自动发起新邮箱登录')))
+  assert.equal((await request('email-settings', { emailSuffix: 'bb.com', autoImportAfterChange: false })).value.autoImportAfterChange, undefined)
+  check('Auto-login after bound email change automatically imports with the new email and syncs OmniMail host on authorization')
   check('Account dialog enforces the configured target and exact original proxy or direct route, with confirmation-time checks')
   const platformEmail = { ...emailBody('email_platform'), proxyUrl: '', outboundProxyId: 'proxy_default' }
   assert.equal((await request('email-begin', platformEmail)).status, 200)

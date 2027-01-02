@@ -6,6 +6,7 @@ import { ZInput } from '@codex-proxy/ui/input'
 import { ZTextarea } from '@codex-proxy/ui/textarea'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZDialog } from '@codex-proxy/ui/dialog'
+import { ZSwitch } from '@codex-proxy/ui/switch'
 import { centerInFrame } from '../utilities/centerInFrame'
 import ChangedEmailImport from './ChangedEmailImport.vue'
 import Notice from './Notice.vue'
@@ -21,6 +22,8 @@ const proxyAuth = ref<InstanceType<typeof ProxyAuthFields> | null>(null)
 const props = defineProps<{ enabled: boolean; jobs: Job[]; sourceAccount?: Account }>()
 const emit = defineEmits<{ submitted: [] }>()
 const omniMailHost = ref('')
+const authorizedMailSite = ref('')
+const autoImportAfterChange = ref(false)
 const configPanel = ref<HTMLElement | null>(null)
 const email = ref(props.sourceAccount?.email || ''), password = ref(''), secret = ref(''), newEmail = ref(''), proxy = ref(''), code = ref('')
 const proxies = ref<ImportProxy[]>([]), proxyMode = ref(''), optionsLoaded = ref(false)
@@ -79,7 +82,13 @@ const mailStatus = ref('')
 watch(() => waiting.value && props.enabled ? active.value?.requestId : undefined, (id, _, cleanup) => {
   code.value = ''
   mailStatus.value = ''
-  if (!id || !omniMailHost.value) return
+  if (!id) return
+  if (!omniMailHost.value) {
+    mailStatus.value = authorizedMailSite.value
+      ? `已授权 OmniMail（${authorizedMailSite.value}），但未保存站点地址，请到“参数配置”点击“保存邮箱配置”`
+      : '未配置 OmniMail 站点，请手动输入验证码'
+    return
+  }
   let cancelled = false
   let retry: ReturnType<typeof setTimeout> | undefined
   cleanup(() => { cancelled = true; clearTimeout(retry) })
@@ -144,10 +153,12 @@ async function refresh() {
   loading.value = true
   try {
     if (!settingsLoaded.value) {
-      const settings = await api.emailSettings()
+      const [settings, site] = await Promise.all([api.emailSettings(), api.mailSite().catch(() => '')])
       if (disposed) return
       suffix.value = savedSuffix.value = settings.emailSuffix
       omniMailHost.value = settings.omniMailHost || ''
+      autoImportAfterChange.value = !!settings.autoImportAfterChange
+      authorizedMailSite.value = site
       settingsLoaded.value = true
     }
     if (!props.sourceAccount && !optionsLoaded.value) {
@@ -171,11 +182,26 @@ async function saveSuffix() {
   if (busy.value || !settingsLoaded.value) return
   busy.value = true; error.value = ''; suffixMessage.value = ''
   try {
-    const settings = await api.saveEmailSettings(normalizeEmailSuffix(suffix.value))
+    const settings = await api.saveEmailSettings(normalizeEmailSuffix(suffix.value), undefined, undefined, autoImportAfterChange.value)
     suffix.value = savedSuffix.value = settings.emailSuffix
-    suffixMessage.value = settings.emailSuffix ? `邮箱后缀已保存为 ${settings.emailSuffix}` : '邮箱后缀已清除，新邮箱可手动填写'
+    autoImportAfterChange.value = !!settings.autoImportAfterChange
+    suffixMessage.value = settings.emailSuffix ? `换绑配置已保存（后缀 ${settings.emailSuffix}）` : '换绑配置已保存，邮箱后缀已清除'
   } catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
+}
+async function toggleAutoImport(value: boolean) {
+  if (busy.value || !settingsLoaded.value) return
+  const prev = autoImportAfterChange.value
+  autoImportAfterChange.value = value
+  busy.value = true; error.value = ''; suffixMessage.value = ''
+  try {
+    const settings = await api.saveEmailSettings(savedSuffix.value, undefined, undefined, value)
+    autoImportAfterChange.value = !!settings.autoImportAfterChange
+    suffixMessage.value = value ? '已开启：关联账号换绑成功后自动登录并同步配置' : '已关闭：换绑成功后需手动确认导入'
+  } catch (e) {
+    autoImportAfterChange.value = prev
+    error.value = (e as Error).message
+  } finally { busy.value = false }
 }
 async function poll() {
   await refresh()
@@ -280,7 +306,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
         <p>{{ active.email }} → {{ active.newEmail }}</p>
         <Notice :tone="active.status === 'verifying' ? 'warning' : 'info'" role="status">{{ active.message }}</Notice>
         <form v-if="waiting" class="settings-fields" autocomplete="off" @submit.prevent="confirmCode">
-          <p v-if="omniMailHost" class="muted">{{ mailStatus }}　https://{{ omniMailHost }}</p>
+          <p v-if="mailStatus" class="muted">{{ mailStatus }}<template v-if="omniMailHost">　https://{{ omniMailHost }}</template></p>
           <label class="field-label">新邮箱换绑验证码<ZInput v-model="code" :maxlength="6" autocomplete="one-time-code" inputmode="numeric" :disabled="busy || !props.enabled" aria-label="邮箱验证码" /></label>
           <ZButton type="primary" :disabled="busy || !props.enabled" :loading="busy" @click="confirmCode">确认换绑并保存资料</ZButton>
         </form>
@@ -373,7 +399,13 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = ''; s
         <div class="settings-fields">
           <p class="muted">保存后缀后，从账号重新授权页点击“换绑”可自动生成目标地址并使用原账号备注登录，输入新邮箱验证码完成换绑后，可在弹窗中确认导入</p>
           <p v-if="omniMailHost" class="muted">OmniMail 站点　https://{{ omniMailHost }}（在参数配置中修改）</p>
+          <Notice v-else-if="authorizedMailSite" tone="warning">已授权 OmniMail（{{ authorizedMailSite }}），但尚未保存站点配置，请到“参数配置”点击“保存邮箱配置”</Notice>
           <label class="field-label">换绑后缀<ZInput v-model="suffix" :maxlength="254" :disabled="busy || !settingsLoaded" placeholder="例如 bb.com，留空可取消自动填写" aria-label="换绑邮箱后缀" /><small>保留原邮箱 @ 前的部分，自动生成新邮箱，生成后仍可手动修改</small></label>
+          <label class="form-actions">
+            <span>换绑成功后自动登录并同步配置</span>
+            <ZSwitch :model-value="autoImportAfterChange" :disabled="busy || !settingsLoaded" aria-label="换绑成功后自动登录并同步配置" @update:model-value="toggleAutoImport" />
+          </label>
+          <small class="muted">仅对从“账号重新授权”列表发起的关联账号换绑生效，换绑成功后自动使用新邮箱登录并沿用原账号配置。</small>
           <p v-if="suffixPreview" class="muted">预览：{{ email || 'abc@icloud.com' }} → {{ suffixPreview }}</p>
           <div class="form-actions"><ZButton :loading="busy" :disabled="busy || !settingsLoaded" @click="saveSuffix">保存邮箱后缀</ZButton><span class="muted">{{ suffix !== savedSuffix ? '后缀尚未保存' : savedSuffix ? `已保存：${savedSuffix}` : '未设置自动换绑后缀' }}</span></div>
           <Notice v-if="suffixMessage" tone="success" role="status">{{ suffixMessage }}</Notice>

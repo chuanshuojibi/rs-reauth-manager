@@ -139,6 +139,19 @@ pub struct Settings {
     omni_mail_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     omni_mail_timeout_seconds: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_import_after_change: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsPatch {
+    email_suffix: String,
+    #[serde(default)]
+    omni_mail_host: Option<String>,
+    #[serde(default)]
+    omni_mail_timeout_seconds: Option<u8>,
+    #[serde(default)]
+    auto_import_after_change: Option<bool>,
 }
 pub(crate) fn normalize_suffix(value: &str) -> Result<String, PluginFault> {
     let suffix = value
@@ -191,24 +204,64 @@ pub async fn settings(host: &HostClient, payload: Option<&[u8]>) -> Result<Value
     let Some(payload) = payload else {
         return Ok(json!(saved));
     };
-    let mut request: Settings =
+    let patch: SettingsPatch =
         serde_json::from_slice(payload).map_err(|_| fault("邮箱后缀设置格式无效"))?;
-    request.email_suffix = normalize_suffix(&request.email_suffix)?;
-    request.omni_mail_timeout_seconds = request
-        .omni_mail_timeout_seconds
-        .or(saved.omni_mail_timeout_seconds);
+    let request = Settings {
+        email_suffix: normalize_suffix(&patch.email_suffix)?,
+        omni_mail_timeout_seconds: patch
+            .omni_mail_timeout_seconds
+            .or(saved.omni_mail_timeout_seconds),
+        omni_mail_host: match patch.omni_mail_host {
+            None => saved.omni_mail_host,
+            Some(host) if host.trim().is_empty() => None,
+            Some(host) => Some(crate::omnimail::normalize_host(&host)?),
+        },
+        auto_import_after_change: patch
+            .auto_import_after_change
+            .unwrap_or(saved.auto_import_after_change),
+    };
     if let Some(seconds) = request.omni_mail_timeout_seconds {
         crate::omnimail::validate_timeout(seconds)?;
     }
-    request.omni_mail_host = match request.omni_mail_host {
-        None => saved.omni_mail_host,
-        Some(host) if host.trim().is_empty() => None,
-        Some(host) => Some(crate::omnimail::normalize_host(&host)?),
-    };
     let reply = host.call("host.state.put", json!({"namespace":"reauth-manager","key":"email-settings","value":request,"expected_version":version}), vec![]).await.map_err(|e| e.into_plugin_fault())?;
     let _: StatePutResult =
         serde_json::from_value(reply.result).map_err(|_| fault("邮箱后缀设置保存失败"))?;
     Ok(json!(request))
+}
+pub(crate) async fn sync_omnimail_host(
+    host: &HostClient,
+    site: &str,
+    timeout_seconds: u8,
+) -> Result<(), PluginFault> {
+    let (mut saved, version) = load_settings(host).await?;
+    let normalized = crate::omnimail::normalize_host(site)?;
+    crate::omnimail::validate_timeout(timeout_seconds)?;
+    if saved.omni_mail_host.as_deref() == Some(normalized.as_str())
+        && saved.omni_mail_timeout_seconds == Some(timeout_seconds)
+    {
+        return Ok(());
+    }
+    saved.omni_mail_host = Some(normalized);
+    saved.omni_mail_timeout_seconds = Some(timeout_seconds);
+    let reply = host.call("host.state.put", json!({"namespace":"reauth-manager","key":"email-settings","value":saved,"expected_version":version}), vec![]).await.map_err(|e| e.into_plugin_fault())?;
+    let _: StatePutResult =
+        serde_json::from_value(reply.result).map_err(|_| fault("OmniMail 站点同步保存失败"))?;
+    Ok(())
+}
+pub(crate) async fn append_log(
+    host: &HostClient,
+    request_id: &str,
+    message: &str,
+) -> Result<(), PluginFault> {
+    let (mut records, version) = load(host).await?;
+    let Some(record) = records.iter_mut().find(|r| r.request_id == request_id) else {
+        return Ok(());
+    };
+    record.logs.push(crate::diagnostics::lifecycle(message));
+    while record.logs.len() > 100 {
+        record.logs.remove(0);
+    }
+    save(host, &records, version).await
 }
 fn active(record: &Record) -> bool {
     matches!(record.status.as_str(), "running" | "verifying")
@@ -427,9 +480,9 @@ pub async fn tick(
     manager: &mut Manager,
     host: &HostClient,
     advance: bool,
-) -> Result<(), PluginFault> {
+) -> Result<Option<String>, PluginFault> {
     let Some(pending) = manager.email_change.as_mut() else {
-        return Ok(());
+        return Ok(None);
     };
     let (mut records, version) = load(host).await?;
     let record = records
@@ -532,6 +585,14 @@ pub async fn tick(
     while record.logs.len() > 100 {
         record.logs.remove(0);
     }
+    let mut auto_import_id = if ended
+        && record.status == "success"
+        && record.source_account_id.is_some()
+    {
+        Some(record.request_id.clone())
+    } else {
+        None
+    };
     if ended
         || had_logs
         || old
@@ -546,7 +607,12 @@ pub async fn tick(
     if ended {
         manager.email_change.take();
     }
-    Ok(())
+    if let Some(change_id) = auto_import_id.take()
+        && load_settings(host).await?.0.auto_import_after_change
+    {
+        return Ok(Some(change_id));
+    }
+    Ok(None)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

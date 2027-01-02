@@ -483,7 +483,7 @@ impl Runtime {
                                 "import_sms_code" => "短信已发送，等待填写六位验证码",
                                 "logout" => "使用现有授权发送退出请求",
                                 "email_begin" => "开始发送新邮箱换绑验证码",
-                                "email_code" => "等待手动输入新邮箱换绑验证码",
+                                "email_code" => "等待新邮箱换绑验证码",
                                 "email_verify" => "开始提交新邮箱换绑确认",
                                 _ => "协议进程正在处理",
                             };

@@ -95,7 +95,7 @@ async function execute(action: 'save' | 'test' | 'domains') {
       clearSecrets()
       domains.value = await api.mailDomainsWithLogin(host, timeout, login, remember.value)
       if (remember.value) site.value = host
-      loginMessage.value = remember.value ? '授权已保存，请确认收件域名并保存邮箱配置' : '登录成功，本次设备会话已撤销'
+      loginMessage.value = remember.value ? '授权及站点地址已保存，请选择收件域名并点击「保存邮箱配置」' : '登录成功，本次设备会话已撤销'
     } else {
       domains.value = null
       const accessToken = token.value.trim()

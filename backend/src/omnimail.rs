@@ -135,19 +135,21 @@ pub async fn check(
     };
     let result = run(&manager, input).await?;
     let public = catalog::project(&result, authenticated);
-    if let Some(saved) = retained.as_mut()
-        && (public.is_err() || saved.save(&call.host, &host, &result).await.is_err())
-    {
-        let revoke = json!({
-            "host":host, "timeoutSeconds":probe.timeout_seconds,
-            "refreshToken":result["refreshToken"], "revoke":true
-        });
-        if !run(&manager, revoke).await.is_ok_and(|r| r["ok"] == true) {
-            return Err(fault("授权未保存，请在 OmniMail 设备管理中确认撤销会话"));
+    if let Some(saved) = retained.as_mut() {
+        if public.is_err() || saved.save(&call.host, &host, &result).await.is_err() {
+            let revoke = json!({
+                "host":host, "timeoutSeconds":probe.timeout_seconds,
+                "refreshToken":result["refreshToken"], "revoke":true
+            });
+            if !run(&manager, revoke).await.is_ok_and(|r| r["ok"] == true) {
+                return Err(fault("授权未保存，请在 OmniMail 设备管理中确认撤销会话"));
+            }
+            return Err(public
+                .err()
+                .unwrap_or_else(|| fault("授权保存失败，本次会话已撤销")));
         }
-        return Err(public
-            .err()
-            .unwrap_or_else(|| fault("授权保存失败，本次会话已撤销")));
+        let _ = crate::email_change::sync_omnimail_host(&call.host, &host, probe.timeout_seconds)
+            .await;
     }
     public
 }
