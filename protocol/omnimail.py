@@ -54,9 +54,8 @@ def is_openai_verification(sender_addr, text):
     )
 
 
-def unique_code(text):
-    codes = set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", str(text or "")))
-    return codes.pop() if len(codes) == 1 else ""
+def find_codes(text):
+    return set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", str(text or "")))
 
 
 def valid_name(value):
@@ -196,9 +195,9 @@ def icloud_code_from_folder(params, token, account_id, address, since, folder):
         text = str(row.get("subject", "")) + " " + str(row.get("preview", ""))
         if not is_openai_verification(sender, text):
             continue
-        code = unique_code(text)
+        codes = find_codes(text)
         uid = str(row.get("id", ""))
-        if not code and re.fullmatch(r"[1-9][0-9]{0,9}", uid):
+        if not codes and re.fullmatch(r"[1-9][0-9]{0,9}", uid):
             detail_params = {"accountId": account_id}
             if folder == "junk":
                 if type(uid_validity) is not int or uid_validity < 1:
@@ -207,9 +206,9 @@ def icloud_code_from_folder(params, token, account_id, address, since, folder):
                 detail_params["uidValidity"] = uid_validity
             detail = request(params, f"/api/icloud/inbox/{uid}?" + urlencode(detail_params), token=token).get("message")
             if isinstance(detail, dict) and address in str(detail.get("to") or "").lower():
-                code = unique_code(detail.get("body") or detail.get("text") or "")
-        if code:
-            return code
+                codes.update(find_codes(detail.get("body") or detail.get("text") or ""))
+        if len(codes) == 1:
+            return codes.pop()
     return ""
 
 
@@ -287,13 +286,13 @@ def inbox_code(params, token):
         text = str(row.get("subject", "")) + " " + str(row.get("preview", ""))
         if not is_openai_verification(row["senderAddress"].lower(), text):
             continue
-        code = unique_code(text)
-        if not code and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", str(row.get("id", ""))):
+        codes = find_codes(text)
+        if not codes and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", str(row.get("id", ""))):
             detail = request(params, "/api/messages/" + str(row["id"]), token=token)["message"]
             if str(detail.get("mailboxAddress")).lower() != address:
                 raise ValueError()
-            code = unique_code(detail.get("text", ""))
-        return {"code": code}
+            codes.update(find_codes(detail.get("text", "")))
+        return {"code": codes.pop() if len(codes) == 1 else ""}
     return {"code": ""}
 
 
